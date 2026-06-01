@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>RBV MAPA ESTOQUE | Gestão Inteligente</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+</head>
+<body>
+    <div id="loader" class="initial-loader">
+        <div class="spinner"></div>
+        <p style="margin-top: 20px; font-weight: 900; letter-spacing: 4px; font-size: 12px;">RBV LOG</p>
+    </div>
+    <div id="root"></div>
+    <script>
+        // Fallback to remove loader if app fails to mount
+        setTimeout(function() {
+            var loader = document.getElementById('loader');
+            if (loader) {
+                console.warn('Loader removed by fallback script.');
+                loader.style.opacity = '0';
+                setTimeout(function() {
+                    if (loader.parentNode) loader.parentNode.removeChild(loader);
+                }, 500);
+            }
+        }, 5000);
+    </script>
+    <script type="module" src="/src/index.tsx"></script>
+</body>
+</html>

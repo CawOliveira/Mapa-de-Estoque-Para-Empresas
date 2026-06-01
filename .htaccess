@@ -1,0 +1,19 @@
+# RBV Logística - Configuração SPA e Cache Zero para Dados em Tempo Real
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteBase /
+    
+    # Se o arquivo existir fisicamente, serve ele (CSS, JS, Imagens)
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_FILENAME} !-d
+    # Caso contrário, manda tudo pro index.html para o React gerenciar
+    RewriteRule . /index.html [L]
+</IfModule>
+
+<IfModule mod_headers.c>
+    # Evita cache de arquivos para garantir que atualizações da planilha reflitam no app
+    Header set Cache-Control "no-cache, no-store, must-revalidate"
+    Header set Pragma "no-cache"
+    Header set Expires 0
+</IfModule>

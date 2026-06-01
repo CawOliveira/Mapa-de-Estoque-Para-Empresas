@@ -1,0 +1,3229 @@
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import * as Icons from 'lucide-react';
+import { PickingModal } from './components/PickingModal';
+import { 
+  DndContext, 
+  useDraggable, 
+  useDroppable, 
+  PointerSensor, 
+  useSensor, 
+  useSensors, 
+  DragOverlay,
+  DragEndEvent,
+  DragStartEvent
+} from '@dnd-kit/core';
+import { analyzeProductImage } from './services/gemini';
+import { supabase, isSupabaseConfigured } from './lib/supabase';
+import { exchangeCode, fetchBlingProducts } from './services/bling';
+import { Product, Street, QueueItem, Movement, User } from './types';
+
+const AUTH = { u: "admin", p: "123" };
+
+const formatSKU = (val: any) => {
+    if (!val) return "---";
+    const s = String(val);
+    if (s.includes("GMT") || s.includes("00:00:00")) return "VERIFICAR SKU";
+    return s;
+};
+
+interface PalletPositionProps {
+  id: string;
+  posNum: number;
+  count: number;
+  onClick: () => void;
+}
+
+const PalletPosition = ({ id, posNum, count, onClick }: PalletPositionProps) => {
+  const {
+    attributes,
+    listeners,
+    setNodeRef: setDraggableRef,
+    transform,
+    isDragging,
+  } = useDraggable({ id });
+
+  const { setNodeRef: setDroppableRef, isOver } = useDroppable({ id });
+
+  const style: React.CSSProperties | undefined = transform ? {
+    transform: `translate3d(${transform.x}px, ${transform.y}px, 0)`,
+    zIndex: 50,
+  } : undefined;
+
+  let bgColor = 'bg-white';
+  let borderColor = 'border-slate-100';
+  let textColor = 'text-slate-400';
+  
+  if (count > 0) {
+    bgColor = count > 5 ? 'bg-indigo-600' : 'bg-indigo-100';
+    borderColor = count > 5 ? 'border-indigo-700' : 'border-indigo-200';
+    textColor = count > 5 ? 'text-white' : 'text-indigo-700';
+  }
+
+  if (isOver) {
+    borderColor = 'border-dashed border-indigo-500 scale-105';
+    bgColor = 'bg-indigo-50';
+  }
+
+  return (
+    <div ref={setDroppableRef} className="relative">
+      <button 
+        ref={setDraggableRef}
+        style={{ ...style, touchAction: 'none' }}
+        {...listeners}
+        {...attributes}
+        onClick={onClick}
+        className={`aspect-square w-full flex flex-col items-center justify-center rounded-xl border-2 transition-all hover:scale-110 hover:shadow-lg z-10 cursor-grab active:cursor-grabbing ${bgColor} ${borderColor} ${textColor} ${isDragging ? 'opacity-0' : ''}`}
+      >
+        <span className="text-[8px] font-black opacity-50">P</span>
+        <span className="text-xs font-black leading-none">{posNum}</span>
+        {count > 0 && <span className="text-[8px] font-bold mt-0.5">({count})</span>}
+      </button>
+    </div>
+  );
+};
+
+
+const App: React.FC = () => {
+  const [isLogged, setIsLogged] = useState(false);
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [view, setView] = useState('dashboard');
+  const [streets, setStreets] = useState<Street[]>([]);
+  const [prods, setProds] = useState<Product[]>([]);
+  const [movements, setMovements] = useState<Movement[]>([]);
+  const [users, setUsers] = useState<User[]>([
+    { id: 'u_admin', email: 'admin@rbv.com', password: '123', role: 'admin', nome: 'Administrador' }
+  ]);
+  const [queue, setQueue] = useState<QueueItem[]>(() => {
+    const saved = localStorage.getItem('rbv_queue');
+    return saved ? JSON.parse(saved) : [];
+  });
+  const [loading, setLoading] = useState(false);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiSearchLoading, setAiSearchLoading] = useState(false);
+  const [filterWithCountOnly, setFilterWithCountOnly] = useState(false);
+  
+  const [search, setSearch] = useState('');
+  const [filter, setFilter] = useState('all');
+  const [selStreet, setSelStreet] = useState('');
+  const [selPos, setSelPos] = useState('');
+  const [selLado, setSelLado] = useState('');
+  const [historySearch, setHistorySearch] = useState('');
+  const [historyType, setHistoryType] = useState('all');
+  const [historyUser, setHistoryUser] = useState('all');
+  const [historyStart, setHistoryStart] = useState('');
+  const [historyEnd, setHistoryEnd] = useState('');
+  const [userHistorySku, setUserHistorySku] = useState('');
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [isTransferMode, setIsTransferMode] = useState(false);
+  const [showBulkModal, setShowBulkModal] = useState(false);
+  const [bulkDest, setBulkDest] = useState({ id_rua: '', numero: '', nivel: '', lado: '' });
+  const [editItem, setEditItem] = useState<Product | null>(null);
+  const [clonedProduct, setClonedProduct] = useState<Partial<Product> | null>(null);
+  const [editStreet, setEditStreet] = useState<Street | null>(null);
+  const [rawText, setRawText] = useState<string>("");
+  const [showProdModal, setShowProdModal] = useState(false);
+  const [showStreetModal, setShowStreetModal] = useState(false);
+  const [showHistoryModal, setShowHistoryModal] = useState<string | null>(null);
+  const [showUserModal, setShowUserModal] = useState(false);
+  const [showUserHistory, setShowUserHistory] = useState<User | null>(null);
+  const [showProfileModal, setShowProfileModal] = useState(false);
+  const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  const [showPickingModal, setShowPickingModal] = useState(false);
+  const [pickingOrderItems, setPickingOrderItems] = useState<{product?: Product, suggestion?: Product, requestedQuantity: number, inputSku: string}[]>([]);
+  const paramsProcessedRef = useRef(false);
+  const [editUser, setEditUser] = useState<User | null>(null);
+  const [showPassword, setShowPassword] = useState(false);
+  const [confirmDialog, setConfirmDialog] = useState<{ isOpen: boolean; message: string; onConfirm: () => void }>({ isOpen: false, message: '', onConfirm: () => {} });
+  
+  const [blingClientId, setBlingClientId] = useState('');
+  const [blingClientSecret, setBlingClientSecret] = useState('');
+  const [syncingBling, setSyncingBling] = useState(false);
+  const [syncProgress, setSyncProgress] = useState('');
+  const [syncingItemId, setSyncingItemId] = useState<string | null>(null);
+
+  const handleSyncItemBling = async (p: Product, overrideCount?: number) => {
+      if (!p.id_bling) {
+          showToast("Este produto não possui ID do Bling.");
+          return;
+      }
+      
+      const allInstances = prods.filter(prod => prod.sku_principal === p.sku_principal && !prod.nome.startsWith('[EXCLUÍDO]'));
+      let newCount = overrideCount !== undefined && !isNaN(overrideCount) ? overrideCount : (p.ultima_contagem || 0);
+
+      if(!window.confirm(`Deseja atualizar o valor do estoque no Bling e espelhar em todas as posições?\n\nProduto: ${p.nome}\nNova Quantidade: ${newCount}`)) return;
+
+      setSyncingItemId(p.id);
+      try {
+          const { fetchBlingDeposits, postBlingStock } = await import('./services/bling');
+          let matrizId = 0;
+          
+          const depositos = await fetchBlingDeposits();
+          const matriz = depositos.find((d: any) => String(d.descricao).toLowerCase().includes('matriz'));
+          if (matriz) {
+              matrizId = matriz.id;
+          } else if (depositos.length > 0) {
+              matrizId = depositos[0].id; // Fallback
+          } else {
+              throw new Error("Nenhum depósito retornado pelo Bling.");
+          }
+          
+          const obs = `substituido via app mapa estoque quantidade anterior ao balanço ${p.estoque_bling || 0} quantidade do balanço ${newCount}`;
+          
+          await postBlingStock(Number(p.id_bling), matrizId, newCount, obs);
+          
+          // Update the `estoque_bling` AND `ultima_contagem` of all instances of this product!
+          const payload = { estoque_bling: newCount, ultima_contagem: newCount };
+          
+          for (const instance of allInstances) {
+             await supabase.from('produtos').update(payload).eq('id', instance.id);
+          }
+          
+          setProds(prev => prev.map(x => {
+             if (x.sku_principal === p.sku_principal) {
+                 return { ...x, ...payload };
+             }
+             return x;
+          }));
+          
+          if (editItem && editItem.sku_principal === p.sku_principal) {
+              setEditItem(prev => {
+                  if(!prev) return prev;
+                  return { ...prev, ...payload };
+              });
+          }
+          
+          const ucInput = document.querySelector('input[name="uc"]') as HTMLInputElement;
+          if (ucInput) ucInput.value = String(newCount);
+
+          showToast("Balanço enviado para o Bling e espelhado localmente!");
+      } catch(err: any) {
+          showToast("Erro ao enviar: " + err.message);
+      } finally {
+          setSyncingItemId(null);
+      }
+  };
+
+  const handleAuthorizeBling = async () => {
+      if (!blingClientId || !blingClientSecret) {
+         showToast("Preencha Client ID e Secret");
+         return;
+      }
+      try {
+          const { saveBlingConfig } = await import('./services/bling');
+          await saveBlingConfig({ client_id: blingClientId, client_secret: blingClientSecret });
+          
+          const state = Math.random().toString(36).substring(7);
+          const redirectUri = "https://mapaestoquerbv.vercel.app/api/bling-webhook"; 
+          
+          window.location.href = `https://www.bling.com.br/Api/v3/oauth/authorize?response_type=code&client_id=${blingClientId}&state=${state}&redirect_uri=https://mapaestoquerbv.vercel.app/api/bling-webhook`;
+      } catch (e: any) {
+          showToast("Erro: " + e.message);
+      }
+  };
+
+  const handleSyncBling = async () => {
+      setSyncingBling(true);
+      setSyncProgress("Baixando do Bling...");
+      try {
+          const blingProds = await fetchBlingProducts((page, total) => {
+              setSyncProgress(`Baixando: ${total} produtos...`);
+          });
+          
+          let added = 0;
+          let updated = 0;
+
+          setSyncProgress("Processando fila no banco local...");
+          
+          const toInsert: Product[] = [];
+          
+          // Pra não sobreescrever os itens com upsert total (o Supabase não permite upsert parcial em múltiplos itens nativamente se a chave primária for gerada por nós, 
+          // mas como nós temos todas as chaves (inclusive do `existing`) podemos mandar o objeto inteiro no `upsert` com todas as chaves preenchidas.
+          const toUpsert: Product[] = [];
+
+          for (let bp of blingProds) {
+              const sku = String(bp.codigo).trim();
+              if (!sku) continue; // Skip products without SKU
+              
+              const existingList = prods.filter(p => p.sku_principal === sku);
+              
+              if (existingList.length > 0) {
+                  for (const existing of existingList) {
+                      toUpsert.push({
+                          id: existing.id,
+                          id_bling: String(bp.id),
+                          sku_principal: existing.sku_principal,
+                          nome: bp.nome,
+                          image_url: bp.imagemURL || '',
+                          estoque_bling: bp.estoque?.saldoVirtualTotal || 0,
+                          extras: existing.extras,
+                          id_rua: existing.id_rua,
+                          numero: existing.numero,
+                          nivel: existing.nivel,
+                          lado: existing.lado,
+                          ultima_contagem: existing.ultima_contagem
+                      });
+                  }
+              } else {
+                  toInsert.push({
+                      id: `pb_${Date.now()}_${Math.random().toString(36).substr(2,9)}`,
+                      id_bling: String(bp.id),
+                      sku_principal: sku,
+                      nome: bp.nome,
+                      image_url: bp.imagemURL || '',
+                      estoque_bling: bp.estoque?.saldoVirtualTotal || 0,
+                      extras: '',
+                      id_rua: null,
+                      numero: 0,
+                      nivel: 0,
+                      lado: '',
+                      ultima_contagem: 0
+                  });
+              }
+          }
+          
+          // Batch process
+          const BATCH_SIZE = 500;
+          
+          for (let i = 0; i < toInsert.length; i += BATCH_SIZE) {
+              const chunk = toInsert.slice(i, i + BATCH_SIZE);
+              await supabase.from('produtos').insert(chunk);
+              added += chunk.length;
+              setSyncProgress(`Salvando novos: ${added}/${toInsert.length}`);
+          }
+          
+          for (let i = 0; i < toUpsert.length; i += BATCH_SIZE) {
+              const chunk = toUpsert.slice(i, i + BATCH_SIZE);
+              await supabase.from('produtos').upsert(chunk);
+              updated += chunk.length;
+              setSyncProgress(`Atualizando existentes: ${updated}/${toUpsert.length}`);
+          }
+          
+          await load();
+          showToast(`Sincronização OK! Novos: ${added} | Atualizados: ${updated}`);
+      } catch (e: any) {
+          showToast("Erro ao sincronizar: " + e.message);
+      } finally {
+          setSyncingBling(false);
+          setSyncProgress('');
+      }
+  };
+
+  useEffect(() => {
+    const urlParams = new URLSearchParams(window.location.search);
+    const code = urlParams.get('code');
+    if (code) {
+      exchangeCode(code).then(() => {
+         showToast("Bling conectado com sucesso!");
+         window.history.replaceState({}, document.title, window.location.pathname);
+      }).catch(e => {
+         showToast("Erro ao conectar Bling: " + e.message);
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    // If no products yet, or already processed, don't run
+    if (prods.length === 0 || paramsProcessedRef.current) return;
+    
+    const params = new URLSearchParams(window.location.search);
+    const orderSkus = params.get('orderSkus'); // Format: SKU1:10,SKU2:5
+    
+    if (orderSkus) {
+      paramsProcessedRef.current = true; // Mark as processed
+      try {
+        // Decode URL parameter to handle special characters like / and *
+        const decodedSkus = decodeURIComponent(orderSkus);
+        
+        // Find products for the SKUs
+        const parsedItems = decodedSkus.split(',').map(item => {
+          const [sku, quantityStr] = item.split(':');
+          const quantity = parseInt(quantityStr) || 0;
+          
+          if (!sku) return null;
+
+          const product = prods.find(p => 
+            p.sku_principal === sku || 
+            (p.extras && p.extras.split(',').map(s => s.trim()).includes(sku))
+          );
+          
+          if (product) {
+              return { product, requestedQuantity: quantity, inputSku: sku };
+          } else {
+               // Fallback logic for suggestions
+               const suggestion = prods.find(p => 
+                 p.sku_principal.toLowerCase().includes(sku.toLowerCase()) || 
+                 p.nome.toLowerCase().includes(sku.toLowerCase()) ||
+                 (p.extras && p.extras.toLowerCase().split(',').map(s => s.trim()).includes(sku.toLowerCase()))
+               );
+               return { suggestion, requestedQuantity: quantity, inputSku: sku };
+          }
+        }).filter(item => item !== null) as {product?: Product, suggestion?: Product, requestedQuantity: number, inputSku: string}[];
+
+        if (parsedItems.length > 0) {
+          setPickingOrderItems(parsedItems);
+          setShowPickingModal(true);
+        }
+      } catch (e) {
+        console.error("Error parsing orderSkus:", e);
+      }
+    }
+  }, [prods]);
+
+  const confirmAction = (message: string, onConfirm: () => void) => {
+    setConfirmDialog({ isOpen: true, message, onConfirm });
+  };
+
+  const handleUpdateProfile = (updatedUser: User) => {
+    setCurrentUser(updatedUser);
+    localStorage.setItem('rbv_user', JSON.stringify(updatedUser));
+    setUsers(prev => prev.map(u => u.id === updatedUser.id ? updatedUser : u));
+    setQueue(prev => [...prev, {
+      type: 'UPDATE_USER',
+      payload: updatedUser,
+      timestamp: Date.now()
+    }]);
+    setShowProfileModal(false);
+    showToast("Perfil atualizado com sucesso!");
+  };
+
+  const goToProduct = (sku: string) => {
+    setView('search');
+    setSearch(sku);
+    setShowUserHistory(null);
+    setShowHistoryModal(null);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [activeDragId, setActiveDragId] = useState<string | null>(null);
+  const [expandedStreet, setExpandedStreet] = useState<string | null>(null);
+  const [mapSidebarPosition, setMapSidebarPosition] = useState<{streetId: string, streetName: string, numero: number} | null>(null);
+
+  const menuItems = useMemo(() => {
+    const items = [
+      { id: 'search', label: 'Estoque', icon: 'Package' },
+      { id: 'warehouse_map', label: 'Mapa', icon: 'Layout' },
+      { id: 'view_streets', label: 'Ruas', icon: 'Map' },
+      { id: 'reg_prod', label: 'Novo', icon: 'PlusCircle' },
+      { id: 'dashboard', label: 'Início', icon: 'LayoutDashboard' },
+      { id: 'history', label: 'Histórico', icon: 'History' },
+      { id: 'report', label: 'Relatório', icon: 'FileText' },
+    ];
+    if (currentUser?.role === 'admin') {
+      items.push({ id: 'users', label: 'Usuários', icon: 'Users' });
+      items.push({ id: 'bling', label: 'Integração Bling', icon: 'RefreshCw' });
+    }
+    return items;
+  }, [currentUser]);
+
+  const sensors = useSensors(
+    useSensor(PointerSensor, {
+      activationConstraint: {
+        distance: 8,
+      },
+    })
+  );
+
+  // Refs for form fields to update them with AI
+  const nomeRef = useRef<HTMLInputElement>(null);
+  const skuRef = useRef<HTMLInputElement>(null);
+  const extrasRef = useRef<HTMLInputElement>(null);
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(null), 3000);
+  };
+
+  const recordMovement = (mov: Omit<Movement, 'id' | 'data_hora' | 'usuario'>) => {
+    let user = currentUser;
+    if (!user) {
+      const saved = localStorage.getItem('rbv_user');
+      if (saved) {
+        try {
+          user = JSON.parse(saved);
+        } catch (e) {
+          console.error("Error parsing saved user for movement", e);
+        }
+      }
+    }
+
+    const product = prods.find(p => p.id === mov.id_produto);
+
+    const newMov: Movement = {
+      ...mov,
+      nome_produto: mov.nome_produto || product?.nome,
+      sku_produto: mov.sku_produto || product?.sku_principal,
+      id: `mov_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
+      data_hora: Date.now(),
+      usuario: user?.nome || user?.email || "Sistema",
+      id_usuario: user?.id
+    };
+    setMovements(prev => [newMov, ...prev]);
+    setQueue(prev => [...prev, { type: 'ADD_MOVEMENT', payload: newMov, timestamp: Date.now() }]);
+  };
+
+
+  const handleLogin = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const fd = new FormData(e.currentTarget);
+    const email = String(fd.get('email')).toLowerCase();
+    const p = String(fd.get('p'));
+    
+    setLoading(true);
+    try {
+      // Busca o usuário diretamente no banco
+      const { data, error } = await supabase
+        .from('usuarios')
+        .select('*')
+        .eq('email', email)
+        .eq('password', p)
+        .single();
+
+      if (error || !data) {
+        showToast("E-mail ou senha incorretos");
+      } else {
+        setIsLogged(true);
+        setCurrentUser(data);
+        localStorage.setItem('rbv_auth', 'true');
+        localStorage.setItem('rbv_user', JSON.stringify(data));
+        showToast(`Bem-vindo, ${data.nome}!`);
+      }
+    } catch (err) {
+      console.error("Erro no login:", err);
+      showToast("Erro ao conectar com o servidor");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    const l = document.getElementById('loader');
+    if (l) {
+      setTimeout(() => {
+        l.style.opacity = '0';
+        setTimeout(() => l.remove(), 500);
+      }, 800);
+    }
+    
+    if (localStorage.getItem('rbv_auth') === 'true') {
+      setIsLogged(true);
+      const savedUser = localStorage.getItem('rbv_user');
+      if (savedUser) {
+        try {
+          setCurrentUser(JSON.parse(savedUser));
+        } catch (e) {
+          console.error("Error parsing saved user", e);
+        }
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isLogged) {
+      load();
+    }
+  }, [isLogged]);
+
+  useEffect(() => {
+    if (!showHistoryModal && !showUserHistory && view !== 'history') {
+      setHistoryStart('');
+      setHistoryEnd('');
+    }
+  }, [showHistoryModal, showUserHistory, view]);
+
+  useEffect(() => {
+    localStorage.setItem('rbv_queue', JSON.stringify(queue));
+  }, [queue]);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const { data: ruasData, error: ruasError } = await supabase.from('ruas').select('*').limit(10000);
+      
+      let allProds: any[] = [];
+      let page = 0;
+      let pageSize = 1000;
+      let hasMoreProds = true;
+      while(hasMoreProds) {
+          const { data: pData, error: prodsError } = await supabase.from('produtos').select('*').range(page * pageSize, (page + 1) * pageSize - 1);
+          if (prodsError) throw prodsError;
+          if (pData) {
+             allProds = [...allProds, ...pData];
+             if (pData.length < pageSize) {
+                 hasMoreProds = false;
+             } else {
+                 page++;
+             }
+          } else {
+             hasMoreProds = false;
+          }
+      }
+      
+      const { data: usersData, error: usersError } = await supabase.from('usuarios').select('*').limit(10000);
+      const { data: movsData, error: movsError } = await supabase.from('movimentacoes').select('*').order('data_hora', { ascending: false }).limit(10000);
+      
+      if (ruasError) throw ruasError;
+      
+      if (ruasData) setStreets(ruasData);
+      
+      // Filtra produtos que estão na fila para serem excluídos
+      const pendingDeletes = queue.filter(q => q.type === 'DELETE_PRODUCT').map(q => q.id);
+      const filteredProds = allProds.map(p => {
+        if (pendingDeletes.includes(p.id)) {
+          return { ...p, nome: p.nome.startsWith('[EXCLUÍDO]') ? p.nome : '[EXCLUÍDO] ' + p.nome, id_rua: null, numero: 0, nivel: 0, lado: '' };
+        }
+        return p;
+      });
+      setProds(filteredProds);
+      
+      if (usersData && usersData.length > 0) setUsers(usersData);
+      if (movsData) setMovements(movsData);
+      try {
+          const { data: config } = await supabase.from('configuracoes_bling').select('*').eq('id', 1).single();
+          if (config) {
+             setBlingClientId(config.client_id || '');
+             setBlingClientSecret(config.client_secret || '');
+          }
+      } catch(e) { } // Ignore if not created yet
+    } catch (e) { 
+      console.error("Erro load:", e);
+      showToast("Erro ao carregar dados do servidor");
+    }
+    setLoading(false);
+  };
+
+  const isSyncing = useRef(false);
+
+  const sync = async () => {
+    if (queue.length === 0 || isSyncing.current) return;
+    isSyncing.current = true;
+    setLoading(true);
+    const deltas = [...queue];
+    
+    try {
+      for (const item of deltas) {
+        if (item.type === 'UPDATE_PRODUCT') {
+          const p = item.payload || item.data;
+          // Evita que um update restaure um produto já excluído no servidor
+          const { data: current } = await supabase.from('produtos').select('nome').eq('id', p.id).single();
+          if (current && current.nome.startsWith('[EXCLUÍDO]')) {
+            console.log(`Ignorando update para produto já excluído: ${p.id}`);
+            continue;
+          }
+          const { error } = await supabase.from('produtos').upsert(p);
+          if (error) throw error;
+        } else if (item.type === 'DELETE_PRODUCT') {
+          if (item.payload) {
+            const newName = item.payload.nome.startsWith('[EXCLUÍDO]') ? item.payload.nome : '[EXCLUÍDO] ' + item.payload.nome;
+            const { error } = await supabase.from('produtos').update({ nome: newName, id_rua: null, numero: 0, nivel: 0, lado: '' }).eq('id', item.id);
+            if (error) throw error;
+          } else {
+            const { data, error: err1 } = await supabase.from('produtos').select('nome').eq('id', item.id).single();
+            if (err1 && err1.code !== 'PGRST116') throw err1;
+            if (data && !data.nome.startsWith('[EXCLUÍDO]')) {
+              const { error: err2 } = await supabase.from('produtos').update({ nome: '[EXCLUÍDO] ' + data.nome, id_rua: null, numero: 0, nivel: 0, lado: '' }).eq('id', item.id);
+              if (err2) throw err2;
+            }
+          }
+        } else if (item.type === 'UPDATE_STREET') {
+          const { error } = await supabase.from('ruas').upsert(item.payload);
+          if (error) throw error;
+        } else if (item.type === 'DELETE_STREET') {
+          const { error } = await supabase.from('ruas').delete().eq('id', item.id);
+          if (error) throw error;
+        } else if (item.type === 'ADD_MOVEMENT') {
+          const { error } = await supabase.from('movimentacoes').upsert(item.payload);
+          if (error) throw error;
+        } else if (item.type === 'UPDATE_USER') {
+          const { error } = await supabase.from('usuarios').upsert(item.payload);
+          if (error) throw error;
+        } else if (item.type === 'DELETE_USER') {
+          const { error } = await supabase.from('usuarios').delete().eq('id', item.id);
+          if (error) throw error;
+        }
+      }
+    } catch (e: any) { 
+      console.error("Erro sync:", e);
+      showToast(`Erro ao salvar no banco: ${e.message || 'Verifique o console'}`);
+    } finally {
+      setQueue(prev => prev.filter(q => !deltas.find(d => d.timestamp === q.timestamp)));
+      if (deltas.length > 0) {
+        load();
+      }
+      isSyncing.current = false;
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (queue.length > 0) {
+      const t = setInterval(sync, 3000);
+      return () => clearInterval(t);
+    }
+  }, [queue]);
+
+  const filtered = useMemo(() => {
+    const t = search.toLowerCase().trim();
+    
+    let result = prods.filter(p => {
+      if (p.nome?.startsWith('[EXCLUÍDO]')) return false;
+      const extras = (p.extras || "").toLowerCase();
+      const m = (p.nome || "").toLowerCase().includes(t) || 
+                (String(p.sku_principal) || "").toLowerCase().includes(t) ||
+                extras.includes(t);
+      
+      if (filter === 'pending') {
+        return m && (!p.id_rua || p.id_rua === "");
+      }
+      
+      if (filter === 'street' && selStreet) {
+        let match = m && String(p.id_rua) === String(selStreet);
+        if (selLado) {
+          const pLado = (p.lado !== undefined && p.lado !== null && p.lado !== '') ? p.lado : (p.lado === '' ? '' : (p.id_rua ? 'A' : ''));
+          const filterLado = selLado === 'SEM' ? '' : selLado;
+          match = match && String(pLado) === String(filterLado);
+        }
+        return match;
+      }
+      
+      return m;
+    });
+
+    if (filter === 'street' && selStreet) {
+        return [...result].sort((a, b) => {
+            const numA = parseInt(String(a.numero), 10) || 0;
+            const numB = parseInt(String(b.numero), 10) || 0;
+            if (numA !== numB) return numA - numB;
+            return (parseInt(String(a.nivel), 10) || 0) - (parseInt(String(b.nivel), 10) || 0);
+        });
+    }
+
+    return [...result].reverse();
+  }, [prods, search, filter, selStreet, selLado]);
+
+  const historyUsers = useMemo(() => {
+    const namesSeen = new Set<string>();
+    const result: { id: string; name: string }[] = [];
+
+    // Adiciona usuários atuais primeiro
+    users.forEach(u => {
+      const name = (u.nome || u.email || "Sem Nome").trim();
+      const nameUpper = name.toUpperCase();
+      if (!namesSeen.has(nameUpper)) {
+        namesSeen.add(nameUpper);
+        result.push({ id: u.id, name });
+      }
+    });
+
+    // Adiciona usuários do histórico que podem não estar mais no sistema
+    movements.forEach(m => {
+      const name = (m.usuario || "Sistema").trim();
+      const nameUpper = name.toUpperCase();
+      if (!namesSeen.has(nameUpper)) {
+        namesSeen.add(nameUpper);
+        result.push({ id: m.id_usuario || name, name });
+      }
+    });
+
+    return result;
+  }, [users, movements]);
+
+  const filteredHistory = useMemo(() => {
+    return movements.filter(m => {
+      const product = prods.find(p => p.id === m.id_produto);
+      const searchLower = historySearch.toLowerCase();
+      const matchesSearch = !historySearch || 
+        (product?.nome?.toLowerCase()?.includes(searchLower)) ||
+        (product?.sku_principal?.toLowerCase()?.includes(searchLower)) ||
+        (m.nome_produto?.toLowerCase()?.includes(searchLower)) ||
+        (m.sku_produto?.toLowerCase()?.includes(searchLower)) ||
+        (m.detalhes?.toLowerCase()?.includes(searchLower)) ||
+        (m.local_origem?.toLowerCase()?.includes(searchLower)) ||
+        (m.local_destino?.toLowerCase()?.includes(searchLower)) ||
+        (m.usuario?.toLowerCase()?.includes(searchLower));
+      
+      const matchesType = historyType === 'all' || m.tipo === historyType;
+      const selectedUser = historyUsers.find(u => u.id === historyUser);
+      const matchesUser = historyUser === 'all' || 
+        m.id_usuario === historyUser || 
+        (selectedUser && m.usuario === selectedUser.name) ||
+        m.usuario === historyUser;
+      
+      const matchesDate = (!historyStart || m.data_hora >= new Date(historyStart).getTime()) &&
+                         (!historyEnd || m.data_hora <= new Date(historyEnd).getTime());
+      
+      return matchesSearch && matchesType && matchesUser && matchesDate;
+    }).sort((a, b) => b.data_hora - a.data_hora);
+  }, [movements, prods, historySearch, historyType, historyUser, historyStart, historyEnd, historyUsers]);
+
+  const groupedHistory = useMemo(() => {
+    return filteredHistory.map(m => ({
+      id: m.id,
+      tipo: m.tipo,
+      usuario: m.usuario,
+      local_origem: m.local_origem,
+      local_destino: m.local_destino,
+      data_hora: m.data_hora,
+      detalhes: m.detalhes,
+      movements: [m]
+    }));
+  }, [filteredHistory]);
+
+  const sortedStreets = useMemo(() => {
+    return [...streets].sort((a, b) => String(a.nome).localeCompare(String(b.nome), undefined, { numeric: true, sensitivity: 'base' }));
+  }, [streets]);
+
+  const availablePositions = useMemo(() => {
+    if (!selStreet) return [];
+    const posSet = new Set<number>();
+    prods.filter(p => String(p.id_rua) === String(selStreet)).forEach(p => posSet.add(Number(p.numero)));
+    return Array.from(posSet).sort((a, b) => a - b);
+  }, [prods, selStreet]);
+
+  const groupedByPos = useMemo<{ [key: string]: Product[] } | null>(() => {
+    if (filter !== 'street' || !selStreet) return null;
+    const groups: { [key: string]: Product[] } = {};
+    filtered.forEach(p => {
+      if (selPos && String(p.numero) !== String(selPos)) return;
+      const pLado = (p.lado !== undefined && p.lado !== null && p.lado !== '') ? p.lado : (p.lado === '' ? '' : (p.id_rua ? 'A' : ''));
+      if (selLado && String(pLado) !== String(selLado === 'SEM' ? '' : selLado)) return;
+      const pos = `P${p.numero}${p.lado ? ' - Lado ' + p.lado : ''}`;
+      if (!groups[pos]) groups[pos] = [];
+      groups[pos].push(p);
+    });
+    return groups;
+  }, [filtered, filter, selStreet, selPos, selLado]);
+
+  const handleAiAnalysis = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setAiLoading(true);
+    try {
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const res = (reader.result as string).split(',')[1];
+          resolve(res);
+        };
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+
+      const info = await analyzeProductImage(base64, file.type);
+      setRawText(info.raw_text || "");
+      
+      if (nomeRef.current) nomeRef.current.value = info.nome;
+      if (skuRef.current) skuRef.current.value = info.sku_principal;
+      if (extrasRef.current) extrasRef.current.value = info.extras;
+      
+      showToast("Informações extraídas com sucesso!");
+    } catch (error) {
+      console.error("AI Analysis error:", error);
+      showToast("Erro ao analisar imagem.");
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleAiSearchAnalysis = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setAiSearchLoading(true);
+    showToast("Gerando informações via IA Gemini...");
+    try {
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const res = (reader.result as string).split(',')[1];
+          resolve(res);
+        };
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+
+      const info = await analyzeProductImage(base64, file.type);
+      
+      const searchTerm = info.sku_principal || info.nome;
+      if (searchTerm) {
+          setSearch(searchTerm);
+          showToast(`Busca preenchida via Imagem/IA: ${searchTerm}`);
+      } else {
+         showToast("IA: Não foi possível identificar o produto.");
+      }
+    } catch (error) {
+      console.error("AI Analysis error:", error);
+      showToast("Erro ao analisar imagem com IA.");
+    } finally {
+      setAiSearchLoading(false);
+      // reset file input
+      e.target.value = '';
+    }
+  };
+
+  const handleDragStart = (event: DragStartEvent) => {
+    setActiveDragId(event.active.id as string);
+  };
+
+  const handleDragEnd = (event: DragEndEvent) => {
+    const { active, over } = event;
+    setActiveDragId(null);
+    
+    if (!over || active.id === over.id) return;
+
+    const [activeStreetId, activePosStr] = (active.id as string).split('|');
+    const [overStreetId, overPosStr] = (over.id as string).split('|');
+    const activePos = Number(activePosStr);
+    const overPos = Number(overPosStr);
+
+    const activeProds = prods.filter(p => String(p.id_rua) === activeStreetId && Number(p.numero) === activePos);
+    const overProds = prods.filter(p => String(p.id_rua) === overStreetId && Number(p.numero) === overPos);
+
+    if (activeProds.length === 0 && overProds.length === 0) return;
+
+    const activeStreetName = streets.find(s => s.id === activeStreetId)?.nome || activeStreetId;
+    const overStreetName = streets.find(s => s.id === overStreetId)?.nome || overStreetId;
+
+    confirmAction(`Deseja realmente trocar os paletes entre a RUA ${activeStreetName} P${activePos} e a RUA ${overStreetName} P${overPos}?`, () => {
+      const newProds = prods.map(p => {
+        const isFromActive = String(p.id_rua) === activeStreetId && Number(p.numero) === activePos;
+        const isFromOver = String(p.id_rua) === overStreetId && Number(p.numero) === overPos;
+
+        if (isFromActive) {
+          return { ...p, id_rua: overStreetId, numero: overPos };
+        }
+        if (isFromOver) {
+          return { ...p, id_rua: activeStreetId, numero: activePos };
+        }
+        return p;
+      });
+
+      setProds(newProds);
+      
+      // Add to queue for sync
+      const deltas: QueueItem[] = [];
+      newProds.forEach(p => {
+        const wasActive = String(p.id_rua) === overStreetId && Number(p.numero) === overPos && activeProds.some(ap => ap.id === p.id);
+        const wasOver = String(p.id_rua) === activeStreetId && Number(p.numero) === activePos && overProds.some(op => op.id === p.id);
+        
+        if (wasActive || wasOver) {
+          deltas.push({
+            type: 'UPDATE_PRODUCT',
+            id: p.id,
+            payload: p,
+            timestamp: Date.now()
+          });
+
+          // Registrar movimentação no histórico
+          const streetName = streets.find(s => s.id === p.id_rua)?.nome || p.id_rua;
+          const oldStreetId = wasActive ? activeStreetId : overStreetId;
+          const oldPos = wasActive ? activePos : overPos;
+          const oldStreetName = streets.find(s => s.id === oldStreetId)?.nome || oldStreetId;
+
+          recordMovement({
+            id_produto: p.id,
+            tipo: 'TRANSFERENCIA',
+            local_origem: `RUA ${oldStreetName} P${oldPos}`,
+            local_destino: `RUA ${streetName} P${p.numero}`,
+            detalhes: `Troca de posição via Mapa (Drag & Drop)`
+          });
+        }
+      });
+      
+      setQueue(prev => [...prev, ...deltas]);
+      showToast(`Posições ${activePos} e ${overPos} trocadas!`);
+    });
+  };
+
+  const reportFilteredProds = useMemo(() => {
+    const t = search.toLowerCase().trim();
+    let res = prods.filter(p => {
+      if (p.nome?.startsWith('[EXCLUÍDO]')) return false;
+      return (p.nome || "").toLowerCase().includes(t) || 
+             (String(p.sku_principal) || "").toLowerCase().includes(t);
+    });
+    
+    if (filterWithCountOnly) {
+       res = res.filter(p => p.ultima_contagem !== undefined && p.ultima_contagem > 0);
+    }
+    
+    return res.sort((a,b) => (a.nome || "").localeCompare(b.nome || ""));
+  }, [prods, search, filterWithCountOnly]);
+
+  return (
+    <div className="flex flex-col md:flex-row h-screen overflow-hidden print:h-auto print:overflow-visible print:bg-white">
+      {!isLogged ? (
+        <div className="fixed inset-0 bg-slate-900 flex items-center justify-center p-4 z-[9999]">
+          <div className="card-neo w-full max-w-md p-8 md:p-12 space-y-8 animate-in fade-in zoom-in duration-500">
+            <div className="text-center space-y-2">
+              <h1 className="text-4xl font-black italic tracking-tighter uppercase">RBV <span className="text-indigo-600">Mapa Estoque</span></h1>
+              <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Sistema de Gestão de Estoque</p>
+            </div>
+            
+            <form onSubmit={handleLogin} className="space-y-6">
+              <div className="space-y-4">
+                <div className="space-y-1">
+                  <label className="text-[10px] font-black text-slate-500 uppercase ml-1">E-mail</label>
+                  <input name="email" type="email" required className="w-full" />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[10px] font-black text-slate-500 uppercase ml-1">Senha</label>
+                  <div className="relative">
+                    <input 
+                      name="p" 
+                      type={showPassword ? "text" : "password"} 
+                      required 
+                      className="w-full pr-12" 
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword(!showPassword)}
+                      className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 hover:text-indigo-600 transition-colors"
+                    >
+                      {showPassword ? <Icons.EyeOff size={18} /> : <Icons.Eye size={18} />}
+                    </button>
+                  </div>
+                </div>
+              </div>
+              
+              <button 
+                type="submit" 
+                disabled={loading}
+                className="w-full bg-indigo-600 text-white py-4 rounded-2xl font-black uppercase tracking-widest shadow-xl shadow-indigo-200 hover:bg-indigo-700 transition-all active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+              >
+                {loading ? (
+                  <>
+                    <Icons.RefreshCw className="animate-spin" size={16} />
+                    ENTRANDO...
+                  </>
+                ) : (
+                  "ENTRAR NO SISTEMA"
+                )}
+              </button>
+            </form>
+            
+            <div className="pt-4 text-center">
+              <p className="text-[8px] font-black text-slate-300 uppercase tracking-[0.2em]">Versão 2.5.0 • 2026</p>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Header Mobile */}
+      <header className="md:hidden bg-white border-b border-slate-100 px-6 py-4 flex items-center justify-between sticky top-0 z-[100] backdrop-blur-md bg-white/80 print:hidden">
+        <div className="flex items-center gap-3">
+          <button 
+            onClick={() => setIsMobileMenuOpen(true)}
+            className="p-2 -ml-2 text-slate-600 hover:bg-slate-100 rounded-xl transition-colors"
+          >
+            <Icons.Menu size={24} />
+          </button>
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 bg-indigo-600 rounded-lg flex items-center justify-center text-white font-black text-xs">RBV</div>
+            <h1 className="text-slate-900 font-black text-sm tracking-tighter uppercase">RBV <span className="text-indigo-500">Mapa Estoque</span></h1>
+          </div>
+        </div>
+        <button 
+          onClick={() => setShowProfileModal(true)}
+          className="w-8 h-8 rounded-full bg-slate-100 flex items-center justify-center text-slate-500 border border-slate-200 overflow-hidden"
+        >
+          {currentUser?.foto ? (
+            <img src={currentUser.foto} alt="" className="w-full h-full object-cover" />
+          ) : (
+            <Icons.User size={16} />
+          )}
+        </button>
+      </header>
+
+      {/* Sidebar Mobile (Drawer) */}
+      {isMobileMenuOpen && (
+        <div className="fixed inset-0 z-[1000] md:hidden">
+          <div 
+            className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-300"
+            onClick={() => setIsMobileMenuOpen(false)}
+          />
+          <aside className="absolute left-0 top-0 bottom-0 w-72 bg-slate-900 shadow-2xl animate-in slide-in-from-left duration-300 flex flex-col">
+            <div className="p-6 flex items-center justify-between border-b border-slate-800">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 bg-indigo-600 rounded-lg flex items-center justify-center text-white font-black text-xs">RBV</div>
+                <h1 className="text-white font-black text-lg tracking-tighter uppercase">RBV <span className="text-indigo-500">Mapa Estoque</span></h1>
+              </div>
+              <button 
+                onClick={() => setIsMobileMenuOpen(false)}
+                className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-xl transition-colors"
+              >
+                <Icons.X size={20} />
+              </button>
+            </div>
+            
+            <nav className="flex-1 p-4 space-y-1 overflow-y-auto">
+              {menuItems.map((item: { id: string; label: string; icon: string }) => {
+                const Icon = (Icons as any)[item.icon];
+                const isActive = view === item.id;
+                return (
+                  <button 
+                    key={item.id} 
+                    onClick={() => { 
+                      if (item.id === 'reg_prod') { setShowProdModal(true); setEditItem(null); }
+                      else if (item.id === 'reg_street') { setShowStreetModal(true); setEditStreet(null); }
+                      else { setView(item.id); setEditItem(null); setEditStreet(null); }
+                      setIsMobileMenuOpen(false);
+                    }} 
+                    className={`w-full flex items-center gap-3 px-4 py-4 rounded-2xl transition-all ${isActive ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-400 hover:bg-slate-800'}`}
+                  >
+                    {Icon && <Icon size={20} strokeWidth={2.5} />}
+                    <span className="text-xs font-black uppercase tracking-widest">{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+
+            <div className="p-4 border-t border-slate-800 space-y-3">
+              <button 
+                onClick={() => {
+                  setShowProfileModal(true);
+                  setIsMobileMenuOpen(false);
+                }}
+                className="w-full flex items-center gap-3 p-3 rounded-2xl bg-slate-800/50 border border-slate-700/50 hover:border-indigo-500 transition-all text-left"
+              >
+                <div className="w-10 h-10 rounded-full bg-slate-800 flex items-center justify-center text-slate-400 border border-slate-700 overflow-hidden">
+                  {currentUser?.foto ? (
+                    <img src={currentUser.foto} alt="" className="w-full h-full object-cover" />
+                  ) : (
+                    <Icons.User size={20} />
+                  )}
+                </div>
+                <div className="flex-1 overflow-hidden">
+                  <p className="text-xs font-black text-white uppercase truncate">{currentUser?.nome}</p>
+                  <p className="text-[10px] font-bold text-slate-500 uppercase tracking-widest truncate">{currentUser?.role}</p>
+                </div>
+              </button>
+              
+              <button 
+                onClick={() => {
+                  setShowLogoutConfirm(true);
+                  setIsMobileMenuOpen(false);
+                }}
+                className="w-full flex items-center justify-center gap-2 py-4 rounded-2xl bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 transition-all font-black text-[10px] uppercase tracking-widest"
+              >
+                <Icons.LogOut size={16} />
+                SAIR DO SISTEMA
+              </button>
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {/* Sidebar Desktop */}
+      <aside className="sidebar w-64 bg-slate-900 text-slate-400 flex flex-col shrink-0 hidden md:flex print:hidden">
+        <div className="p-8">
+          <h1 className="text-white font-black text-xl tracking-tighter uppercase">RBV <span className="text-indigo-500">Mapa Estoque</span></h1>
+        </div>
+        <nav className="flex-1 px-4 space-y-1">
+          {menuItems.map((item: { id: string; label: string; icon: string }) => {
+            const Icon = (Icons as any)[item.icon];
+            return (
+              <button key={item.id} onClick={() => { 
+                if (item.id === 'reg_prod') { setShowProdModal(true); setEditItem(null); }
+                else if (item.id === 'reg_street') { setShowStreetModal(true); setEditStreet(null); }
+                else { setView(item.id); setEditItem(null); setEditStreet(null); }
+              }} className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-all ${view === item.id ? 'bg-indigo-600 text-white shadow-lg' : 'hover:bg-slate-800'}`}>
+                {Icon && <Icon size={16} color={view === item.id ? "white" : "#64748b"} strokeWidth={2.5} />}
+                <span className="text-[10px] font-black uppercase tracking-widest">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+        <div className="p-6 border-t border-slate-800 space-y-4">
+          <button 
+            onClick={() => setShowProfileModal(true)}
+            className="flex items-center gap-3 px-2 w-full text-left group"
+          >
+            <div className="w-8 h-8 rounded-full bg-slate-800 flex items-center justify-center text-slate-400 border border-slate-700 overflow-hidden group-hover:border-indigo-500 transition-all">
+              {currentUser?.foto ? (
+                <img src={currentUser.foto} alt="" className="w-full h-full object-cover" />
+              ) : (
+                <Icons.User size={16} />
+              )}
+            </div>
+            <div className="overflow-hidden flex-1">
+              <p className="text-[10px] font-black text-white uppercase truncate group-hover:text-indigo-400 transition-colors">{currentUser?.nome}</p>
+              <p className="text-[8px] font-bold text-slate-500 uppercase tracking-widest truncate">{currentUser?.role}</p>
+            </div>
+            <Icons.Settings size={12} className="text-slate-600 group-hover:text-indigo-400 transition-colors" />
+          </button>
+          <button 
+            onClick={() => setShowLogoutConfirm(true)}
+            className="w-full flex items-center justify-center gap-2 py-3 rounded-xl border-2 border-slate-800 text-slate-500 hover:text-white hover:border-slate-700 transition-all font-black text-[10px] uppercase tracking-widest"
+          >
+            <Icons.LogOut size={14} />
+            SAIR
+          </button>
+        </div>
+      </aside>
+
+
+      {/* Modal de Confirmação de Logout */}
+      {showLogoutConfirm && (
+        <div className="fixed inset-0 bg-slate-900/90 backdrop-blur-sm z-[500] flex items-center justify-center p-6">
+          <div className="bg-white w-full max-w-xs rounded-[2.5rem] p-8 shadow-2xl animate-in fade-in zoom-in duration-300 text-center space-y-6">
+            <div className="w-20 h-20 bg-rose-50 text-rose-500 rounded-full flex items-center justify-center mx-auto shadow-inner">
+              <Icons.LogOut size={32} strokeWidth={2.5} />
+            </div>
+            <div className="space-y-2">
+              <h3 className="text-xl font-black uppercase italic tracking-tighter text-slate-900">Encerrar Sessão?</h3>
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest leading-relaxed">Você precisará entrar novamente para acessar os dados.</p>
+            </div>
+            <div className="flex flex-col gap-3">
+              <button 
+                onClick={() => {
+                  setIsLogged(false);
+                  setCurrentUser(null);
+                  localStorage.removeItem('rbv_auth');
+                  localStorage.removeItem('rbv_user');
+                  setShowLogoutConfirm(false);
+                }}
+                className="w-full py-4 bg-rose-600 text-white rounded-2xl font-black text-[10px] uppercase tracking-widest shadow-lg shadow-rose-200 hover:bg-rose-700 transition-all active:scale-95"
+              >
+                SIM, SAIR AGORA
+              </button>
+              <button 
+                onClick={() => setShowLogoutConfirm(false)}
+                className="w-full py-4 bg-slate-100 text-slate-500 rounded-2xl font-black text-[10px] uppercase tracking-widest hover:bg-slate-200 transition-all active:scale-95"
+              >
+                CANCELAR
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Perfil */}
+      {showProfileModal && currentUser && (
+        <div className="fixed inset-0 bg-slate-900/90 backdrop-blur-sm z-[500] flex items-center justify-center p-6">
+          <div className="bg-white w-full max-w-md rounded-[2.5rem] p-8 shadow-2xl animate-in fade-in zoom-in duration-300 space-y-8">
+            <div className="flex justify-between items-center">
+              <h3 className="text-2xl font-black uppercase italic tracking-tighter text-slate-900 border-b-4 border-indigo-500 pb-1">Meu Perfil</h3>
+              <button onClick={() => setShowProfileModal(false)} className="p-2 hover:bg-slate-100 rounded-full transition-colors">
+                <Icons.X size={24} className="text-slate-400" />
+              </button>
+            </div>
+
+            <div className="flex flex-col items-center gap-6">
+              <div className="relative group">
+                <div className="w-32 h-32 rounded-full bg-slate-100 border-4 border-white shadow-xl overflow-hidden flex items-center justify-center">
+                  {currentUser.foto ? (
+                    <img src={currentUser.foto} alt="" className="w-full h-full object-cover" />
+                  ) : (
+                    <Icons.User size={48} className="text-slate-300" />
+                  )}
+                </div>
+                <label className="absolute bottom-0 right-0 w-10 h-10 bg-indigo-600 text-white rounded-full flex items-center justify-center cursor-pointer shadow-lg hover:bg-indigo-700 transition-all active:scale-90 border-2 border-white">
+                  <Icons.Camera size={18} strokeWidth={2.5} />
+                  <input 
+                    type="file" 
+                    className="hidden" 
+                    accept="image/*"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) {
+                        const reader = new FileReader();
+                        reader.onloadend = () => {
+                          handleUpdateProfile({ ...currentUser, foto: reader.result as string });
+                        };
+                        reader.readAsDataURL(file);
+                      }
+                    }}
+                  />
+                </label>
+              </div>
+
+              <div className="w-full space-y-4">
+                <div className="space-y-1.5">
+                  <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Nome Completo</label>
+                  <div className="relative">
+                    <input 
+                      type="text" 
+                      id="profile-name"
+                      defaultValue={currentUser.nome}
+                      className="w-full px-6 py-4 bg-slate-50 border-2 border-slate-100 rounded-2xl font-bold text-sm focus:border-indigo-500 focus:bg-white transition-all outline-none"
+                      placeholder="Seu nome"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">E-mail (Não editável)</label>
+                  <div className="relative">
+                    <input 
+                      type="email" 
+                      value={currentUser.email}
+                      disabled
+                      className="w-full px-6 py-4 bg-slate-100 border-2 border-slate-100 rounded-2xl font-bold text-sm text-slate-400 cursor-not-allowed outline-none"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex gap-3">
+              <button 
+                onClick={() => setShowProfileModal(false)}
+                className="flex-1 py-4 bg-slate-100 text-slate-500 rounded-2xl font-black text-[10px] uppercase tracking-widest hover:bg-slate-200 transition-all active:scale-95"
+              >
+                CANCELAR
+              </button>
+              <button 
+                onClick={() => {
+                  const nameInput = document.getElementById('profile-name') as HTMLInputElement;
+                  handleUpdateProfile({ ...currentUser, nome: nameInput.value });
+                }}
+                className="flex-1 py-4 bg-indigo-600 text-white rounded-2xl font-black text-[10px] uppercase tracking-widest hover:bg-indigo-700 transition-all active:scale-95 shadow-lg shadow-indigo-200"
+              >
+                SALVAR ALTERAÇÕES
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Conteúdo Principal */}
+      <main className="flex-1 overflow-y-auto p-4 md:p-8 custom-scrollbar bg-slate-50 text-slate-900 print:overflow-visible print:p-0 print:bg-white print:m-0">
+        {!isSupabaseConfigured && (
+          <div className="mb-6 p-4 bg-amber-100 border-2 border-amber-300 rounded-xl text-amber-900 text-[10px] font-black uppercase tracking-widest flex items-center gap-3">
+            <Icons.AlertTriangle size={20} className="text-amber-600" />
+            <span>Banco de dados não configurado. Vá em Settings &gt; Environment Variables e configure VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY.</span>
+          </div>
+        )}
+        {toast && (
+          <div className="fixed top-4 right-4 bg-slate-900 text-white px-6 py-3 rounded-xl shadow-2xl z-[9999] font-black text-[10px] uppercase tracking-widest animate-bounce">
+            {toast}
+          </div>
+        )}
+        <div className="max-w-6xl mx-auto">
+          
+          {view === 'users' && currentUser?.role === 'admin' && (
+            <div className="space-y-6">
+              <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                <h2 className="text-2xl md:text-3xl font-black italic tracking-tighter uppercase border-b-4 border-indigo-500 pb-1">Gestão de Usuários</h2>
+                <button onClick={() => setShowUserModal(true)} className="btn-action bg-indigo-600 text-white border-none w-full md:w-auto">
+                  <Icons.UserPlus size={16} strokeWidth={2.5} /> NOVO USUÁRIO
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                {users.map(u => (
+                  <div key={u.id} className="card-neo p-6 flex flex-col gap-4 relative overflow-hidden">
+                    <div className="flex items-center gap-4">
+                      <div className="w-12 h-12 rounded-full bg-indigo-100 flex items-center justify-center text-indigo-600">
+                        <Icons.User size={24} />
+                      </div>
+                      <div>
+                        <h4 className="font-black uppercase text-sm">{u.nome}</h4>
+                        <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{u.email}</p>
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between pt-4 border-t border-slate-100">
+                      <div className="flex items-center gap-2">
+                        <span className={`text-[10px] font-black px-3 py-1 rounded-full uppercase ${u.role === 'admin' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600'}`}>
+                          {u.role}
+                        </span>
+                        <button 
+                          onClick={() => setShowUserHistory(u)}
+                          className="p-2 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-all flex items-center gap-1"
+                          title="Ver Histórico de Ações"
+                        >
+                          <Icons.History size={16} />
+                        </button>
+                      </div>
+                      {u.role !== 'admin' && (
+                        <div className="flex gap-2">
+                          <button onClick={() => { setEditUser(u); setShowUserModal(true); }} className="p-2 text-indigo-600 hover:bg-indigo-50 rounded-lg transition-all">
+                            <Icons.Pencil size={16} />
+                          </button>
+                          <button onClick={() => {
+                            confirmAction(`Excluir usuário ${u.nome}?`, () => {
+                              setUsers(prev => prev.filter(x => x.id !== u.id));
+                              setQueue(prev => [...prev, { type: 'DELETE_USER', id: u.id, timestamp: Date.now() }]);
+                            });
+                          }} className="p-2 text-rose-600 hover:bg-rose-50 rounded-lg transition-all">
+                            <Icons.Trash2 size={16} />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          {view === 'dashboard' && (
+            <div className="space-y-6">
+               <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                  <h2 className="text-2xl md:text-3xl font-black italic tracking-tighter uppercase border-b-4 border-indigo-500 pb-1">Painel Geral</h2>
+                  <button onClick={load} className="btn-action bg-white border-2 w-full md:w-auto">
+                     <Icons.RefreshCw color="#0f172a" className={loading ? 'animate-spin' : ''} size={16} strokeWidth={2.5}/>
+                     ATUALIZAR DADOS
+                  </button>
+               </div>
+               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div onClick={() => setView('search')} className="card-neo p-6 md:p-8 cursor-pointer hover:border-indigo-400 transition-all">
+                     <p className="text-3xl md:text-4xl font-black">{prods.filter(p => !p.nome?.startsWith('[EXCLUÍDO]')).length}</p>
+                     <p className="text-[10px] font-bold text-slate-500 uppercase mt-1">Produtos no Banco</p>
+                  </div>
+                  <div onClick={() => { setFilter('pending'); setView('search'); }} className="card-neo p-6 md:p-8 cursor-pointer border-amber-300 bg-amber-50">
+                     <p className="text-3xl md:text-4xl font-black text-amber-700">{prods.filter(p => !p.id_rua && !p.nome?.startsWith('[EXCLUÍDO]')).length}</p>
+                     <p className="text-[10px] font-bold text-slate-500 uppercase mt-1">Pendentes de Endereço</p>
+                  </div>
+                  <div onClick={() => setView('view_streets')} className="card-neo p-6 md:p-8 bg-sky-50 border-sky-200 cursor-pointer hover:bg-sky-100 transition-all">
+                     <p className="text-3xl md:text-4xl font-black text-slate-900">{streets.length}</p>
+                     <p className="text-[10px] font-bold text-slate-500 uppercase mt-1">Total de Ruas</p>
+                  </div>
+               </div>
+            </div>
+          )}
+
+          {view === 'history' && (
+            <div className="space-y-6">
+              <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                <h2 className="text-2xl md:text-3xl font-black italic tracking-tighter uppercase border-b-4 border-indigo-500 pb-1">Histórico Geral</h2>
+                <div className="flex gap-2 w-full md:w-auto">
+                  <button onClick={load} className="btn-action bg-white border-2 flex-1 md:flex-none">
+                    <Icons.RefreshCw color="#0f172a" className={loading ? 'animate-spin' : ''} size={16} strokeWidth={2.5}/>
+                    ATUALIZAR
+                  </button>
+                  {(historySearch || historyType !== 'all' || historyUser !== 'all' || historyStart || historyEnd) && (
+                    <button 
+                      onClick={() => {
+                        setHistorySearch('');
+                        setHistoryType('all');
+                        setHistoryUser('all');
+                        setHistoryStart('');
+                        setHistoryEnd('');
+                      }} 
+                      className="btn-action bg-rose-50 text-rose-600 border-rose-100 flex-1 md:flex-none"
+                    >
+                      <Icons.X size={16} strokeWidth={2.5}/>
+                      LIMPAR
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="card-neo p-4 flex flex-col md:flex-row gap-3">
+                <div className="relative flex-1">
+                  <Icons.Search className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" size={18} />
+                  <input 
+                    placeholder="Buscar por produto, SKU, detalhes ou usuário..." 
+                    value={historySearch} 
+                    onChange={e => setHistorySearch(e.target.value)} 
+                    className="w-full !pl-12 pr-4 py-3 rounded-xl outline-none font-bold bg-slate-50 border-2 border-transparent focus:border-indigo-500 transition-all" 
+                  />
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <select 
+                    value={historyType} 
+                    onChange={e => setHistoryType(e.target.value)} 
+                    className="rounded-xl px-4 py-3 font-bold border-2 text-[10px] uppercase outline-none focus:border-indigo-500"
+                  >
+                    <option value="all">TODOS OS TIPOS</option>
+                    <option value="ENTRADA">ENTRADA</option>
+                    <option value="EXCLUÍDO">EXCLUÍDO</option>
+                    <option value="TRANSFERENCIA">TRANSFERÊNCIA</option>
+                    <option value="CONTAGEM">CONTAGEM</option>
+                    <option value="EDIÇÃO">EDIÇÃO</option>
+                  </select>
+                  <select 
+                    value={historyUser} 
+                    onChange={e => setHistoryUser(e.target.value)} 
+                    className="rounded-xl px-4 py-3 font-bold border-2 text-[10px] uppercase outline-none focus:border-indigo-500"
+                  >
+                    <option value="all">TODOS USUÁRIOS</option>
+                    {historyUsers.map(u => (
+                      <option key={u.id} value={u.id}>{u.name}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="bg-white rounded-3xl border border-slate-100 shadow-sm overflow-hidden">
+                <div className="bg-slate-50 px-5 py-3 border-b border-slate-100 flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Icons.Filter size={14} className="text-slate-400" />
+                    <span className="text-[10px] font-black uppercase tracking-widest text-slate-500">Filtrar por Período</span>
+                  </div>
+                  {(historyStart || historyEnd) && (
+                    <button 
+                      onClick={() => { setHistoryStart(''); setHistoryEnd(''); }}
+                      className="flex items-center gap-1.5 px-3 py-1.5 bg-rose-50 text-rose-600 text-[10px] font-black uppercase rounded-xl border border-rose-100 hover:bg-rose-100 transition-all shadow-sm active:scale-95"
+                    >
+                      <Icons.Trash2 size={12} />
+                      Limpar Datas
+                    </button>
+                  )}
+                </div>
+                <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-bold text-slate-400 uppercase ml-1">Data Inicial</label>
+                    <input 
+                      type="datetime-local" 
+                      value={historyStart} 
+                      onChange={e => setHistoryStart(e.target.value)} 
+                      className="w-full px-4 py-2.5 rounded-xl border border-slate-200 bg-slate-50/50 font-bold focus:bg-white focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/5 outline-none transition-all text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-bold text-slate-400 uppercase ml-1">Data Final</label>
+                    <input 
+                      type="datetime-local" 
+                      value={historyEnd} 
+                      onChange={e => setHistoryEnd(e.target.value)} 
+                      className="w-full px-4 py-2.5 rounded-xl border border-slate-200 bg-slate-50/50 font-bold focus:bg-white focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/5 outline-none transition-all text-xs"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                {groupedHistory.length > 0 ? (
+                  groupedHistory.map(group => {
+                    return (
+                      <div key={group.id} className="card-neo p-4 md:p-6 flex flex-col md:flex-row md:items-start gap-4 hover:border-indigo-200 transition-all">
+                        <div className="flex-1 space-y-3">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className={`text-[10px] font-black px-2 py-1 rounded-lg uppercase ${
+                              group.tipo === 'ENTRADA' ? 'bg-emerald-100 text-emerald-700' :
+                              group.tipo === 'SAIDA' ? 'bg-rose-100 text-rose-700' :
+                              group.tipo === 'EXCLUÍDO' ? 'bg-rose-600 text-white' :
+                              group.tipo === 'CONTAGEM' ? 'bg-amber-100 text-amber-700' :
+                              group.tipo === 'EDIÇÃO' ? 'bg-sky-100 text-sky-700' :
+                              'bg-indigo-100 text-indigo-700'
+                            }`}>
+                              {group.tipo}
+                            </span>
+                            <span className="text-[10px] font-black text-slate-400 uppercase">
+                              {new Date(group.data_hora).toLocaleString('pt-BR')}
+                            </span>
+                          </div>
+                          
+                          <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
+                            <div className="space-y-2">
+                              {group.movements.map(m => {
+                                  const product = prods.find(p => p.id === m.id_produto);
+                                  const sku = product?.sku_principal || m.sku_produto;
+                                  return (
+                                    <div 
+                                      key={m.id} 
+                                      className={`flex items-center justify-between ${sku ? 'cursor-pointer hover:bg-indigo-50/50 -mx-2 px-2 py-1 rounded-lg transition-colors group' : ''}`}
+                                      onClick={() => sku && goToProduct(sku)}
+                                    >
+                                      <span className={`font-bold text-sm text-slate-800 ${sku ? 'group-hover:text-indigo-600' : ''}`}>
+                                        {product?.nome || m.nome_produto || 'Produto Removido'}
+                                        {sku && <span className="ml-2 text-[10px] text-slate-400 font-bold group-hover:text-indigo-400">({formatSKU(sku)})</span>}
+                                      </span>
+                                    {group.tipo === 'CONTAGEM' && (
+                                      <div className="flex flex-col items-end gap-0.5">
+                                        <span className="text-[10px] font-black bg-amber-100 text-amber-700 px-2 py-0.5 rounded-lg">
+                                          QTD: {m.quantidade}
+                                        </span>
+                                        {m.quantidade_anterior !== undefined && (
+                                          <span className={`text-[8px] font-bold ${
+                                            (m.quantidade || 0) > (m.quantidade_anterior || 0) ? 'text-emerald-600' : 'text-rose-600'
+                                          }`}>
+                                            {(m.quantidade || 0) > (m.quantidade_anterior || 0) ? '+' : ''}
+                                            {(m.quantidade || 0) - (m.quantidade_anterior || 0)} unidades
+                                          </span>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <div className="text-[10px] font-bold text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
+                            {group.tipo === 'TRANSFERENCIA' && (
+                              <>
+                                <p className="uppercase"><span className="text-slate-400">DE:</span> {group.local_origem}</p>
+                                <p className="uppercase"><span className="text-slate-400">PARA:</span> {group.local_destino}</p>
+                              </>
+                            )}
+                            {group.tipo === 'ENTRADA' && (
+                              <p className="uppercase"><span className="text-slate-400">DESTINO:</span> {group.local_destino}</p>
+                            )}
+                            {group.tipo === 'SAIDA' && (
+                              <p className="uppercase"><span className="text-slate-400">ORIGEM:</span> {group.local_origem}</p>
+                            )}
+                          </div>
+                          {group.detalhes && (
+                            <div className="border-t border-slate-100 pt-2">
+                              {group.tipo === 'EDIÇÃO' && group.detalhes.startsWith('Campos alterados:') ? (
+                                <div className="space-y-1">
+                                  <p className="text-[9px] font-black text-slate-400 uppercase mb-1">Detalhamento da Edição:</p>
+                                  {group.detalhes.replace('Campos alterados: ', '').split(' | ').map((change, idx) => (
+                                    <div key={idx} className="flex items-start gap-1.5">
+                                      <div className="w-1 h-1 rounded-full bg-sky-400 mt-1.5 shrink-0" />
+                                      <p className="text-[10px] text-slate-600 font-medium leading-tight">{change}</p>
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : (
+                                <p className="text-[10px] text-slate-500 italic">
+                                  {group.detalhes}
+                                </p>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                        <div className="md:text-right border-t md:border-t-0 md:border-l border-slate-100 pt-4 md:pt-0 md:pl-6">
+                          <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest mb-1">Realizado por</p>
+                          <div className="flex items-center md:justify-end gap-2">
+                            <div className="w-6 h-6 rounded-full bg-slate-100 flex items-center justify-center text-slate-500">
+                              <Icons.User size={12} />
+                            </div>
+                            <span className="text-[10px] font-black uppercase text-slate-900">{group.usuario}</span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })
+                ) : (
+                  <div className="py-20 text-center card-neo border-dashed">
+                    <Icons.History className="mx-auto text-slate-200 mb-4" size={48} />
+                    <p className="text-slate-400 font-black uppercase text-xs">Nenhuma movimentação encontrada com os filtros atuais</p>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {view === 'search' && (
+            <div className="space-y-4 md:space-y-6">
+               <div className="card-neo p-4 flex flex-col gap-4">
+                  <div className="flex items-center gap-2 relative">
+                    <input 
+                       placeholder="Buscar SKU ou nome..." 
+                       value={search} 
+                       onChange={e=>setSearch(e.target.value)} 
+                       className="w-full rounded-xl py-3 px-4 outline-none font-bold border-2 border-slate-100 pr-12" 
+                    />
+                    <label className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer bg-slate-100 p-2 rounded-lg hover:bg-slate-200 transition-colors" title="Preencher com IA Gemini">
+                       <input 
+                          type="file" 
+                          accept="image/*" 
+                          capture="environment"
+                          title="Preencher com Google Gemini (IA)"
+                          className="hidden" 
+                          onChange={handleAiSearchAnalysis} 
+                          disabled={aiSearchLoading}
+                       />
+                       {aiSearchLoading ? <Icons.Loader className="animate-spin text-indigo-600" size={18} /> : <Icons.Camera size={18} className="text-slate-500" />}
+                    </label>
+                  </div>
+                  
+                  <div className="flex flex-wrap gap-2 w-full border-b border-slate-100 pb-3 items-center">
+                     <select value={selStreet} onChange={e=>{setSelStreet(e.target.value); setFilter('street'); setSelPos(''); setSelLado('');}} className="flex-1 md:w-48 rounded-xl font-bold border-2 text-[10px] uppercase px-2 py-2">
+                        <option value="">FILTRAR RUA...</option>
+                        {sortedStreets.map(s => <option key={s.id} value={s.id}>{s.nome}</option>)}
+                     </select>
+                     {selStreet && (
+                       <>
+                         <select value={selLado} onChange={e=>setSelLado(e.target.value)} className="flex-1 md:w-32 rounded-xl font-bold border-2 text-[10px] uppercase bg-indigo-50 border-indigo-200 px-2 py-2">
+                            <option value="">TODOS LADOS</option>
+                            <option value="A">LADO A</option>
+                            <option value="B">LADO B</option>
+                            <option value="SEM">SEM LADO</option>
+                         </select>
+                         <select value={selPos} onChange={e=>setSelPos(e.target.value)} className="flex-1 md:w-32 rounded-xl font-bold border-2 text-[10px] uppercase bg-indigo-50 border-indigo-200 px-2 py-2">
+                            <option value="">TODAS POS.</option>
+                            {availablePositions.map(p => <option key={p} value={p}>P{p}</option>)}
+                         </select>
+                       </>
+                     )}
+                     {(search || selStreet || selPos || selLado || filter === 'pending') && (
+                       <button 
+                         onClick={() => { setSearch(''); setSelStreet(''); setSelPos(''); setSelLado(''); setFilter('all'); }} 
+                         className="flex items-center justify-center gap-1 px-3 py-2 rounded-xl font-black uppercase text-[10px] text-slate-500 hover:bg-slate-100 hover:text-slate-700 transition-colors"
+                         title="Limpar Filtros"
+                       >
+                         <Icons.X size={14} strokeWidth={2.5} />
+                         <span className="hidden sm:inline">LIMPAR</span>
+                       </button>
+                     )}
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                     <button onClick={() => { setFilter(filter === 'pending' ? 'all' : 'pending'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-4 py-3 rounded-xl font-black uppercase text-[10px] border-2 ${filter === 'pending' ? 'bg-red-600 text-white border-red-600' : 'bg-white text-slate-600 border-slate-200'}`}>PENDENTES</button>
+                     {!isTransferMode ? (
+                       <button 
+                          onClick={() => setIsTransferMode(true)} 
+                          className="flex-1 md:flex-none px-4 py-3 rounded-xl font-black uppercase text-[10px] border-2 bg-indigo-600 text-white border-indigo-600 hover:bg-indigo-700 transition-colors"
+                       >
+                          TRANSFERÊNCIA EM MASSA
+                       </button>
+                     ) : (
+                       <>
+                         <button 
+                            onClick={() => {
+                              let itemsToSelect: Product[] = [];
+                              if (groupedByPos) {
+                                itemsToSelect = Object.values(groupedByPos).flat();
+                              } else {
+                                itemsToSelect = filtered;
+                              }
+                              const ids = itemsToSelect.map(p => p.id);
+                              const allSelected = ids.length > 0 && ids.every(id => selectedIds.includes(id));
+                              if (allSelected) {
+                                setSelectedIds(prev => prev.filter(id => !ids.includes(id)));
+                              } else {
+                                setSelectedIds(prev => Array.from(new Set([...prev, ...ids])));
+                              }
+                            }} 
+                            className="flex-1 md:flex-none px-4 py-3 rounded-xl font-black uppercase text-[10px] border-2 bg-indigo-600 text-white border-indigo-600 hover:bg-indigo-700 transition-colors"
+                         >
+                            {(() => {
+                              let items = groupedByPos ? Object.values(groupedByPos).flat() : filtered;
+                              let ids = items.map(p => p.id);
+                              return ids.length > 0 && ids.every(id => selectedIds.includes(id)) ? 'Desmarcar Tudo' : 'Selecionar Tudo';
+                            })()}
+                         </button>
+                         <button 
+                            onClick={() => {
+                              setIsTransferMode(false);
+                              setSelectedIds([]);
+                            }} 
+                            className="flex-1 md:flex-none px-4 py-3 rounded-xl font-black uppercase text-[10px] border-2 bg-rose-600 text-white border-rose-600 hover:bg-rose-700 transition-colors"
+                         >
+                            CANCELAR
+                         </button>
+                       </>
+                     )}
+                  </div>
+               </div>
+               
+               <div className="space-y-8">
+                  {filter === 'street' && selStreet && groupedByPos ? (
+                    Object.keys(groupedByPos).sort((a, b) => {
+                      const numA = parseInt(a.replace(/\D/g, '')) || 0;
+                      const numB = parseInt(b.replace(/\D/g, '')) || 0;
+                      return numA - numB;
+                    }).map(pos => (
+                      <div key={pos} className="space-y-4">
+                        <div className="flex items-center gap-4">
+                          <div className="h-1 flex-1 bg-indigo-100 rounded-full"></div>
+                          <h3 className="text-4xl font-black text-indigo-900 uppercase tracking-tighter italic">{pos}</h3>
+                          <div className="h-1 flex-1 bg-indigo-100 rounded-full"></div>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 md:gap-6">
+                          {groupedByPos[pos].map(p => {
+                            const rua = streets.find(s => String(s.id) === String(p.id_rua));
+                            return (
+                              <div key={p.id} className={`card-neo p-4 md:p-6 flex flex-col gap-3 border-2 transition-all relative ${selectedIds.includes(p.id) ? 'border-indigo-500 bg-indigo-50/30' : 'border-slate-100 hover:border-indigo-200'}`}>
+                                {isTransferMode && (
+                                  <div className="absolute top-2 right-2 z-10">
+                                    <input 
+                                      type="checkbox" 
+                                      checked={selectedIds.includes(p.id)} 
+                                      onChange={() => {
+                                        setSelectedIds(prev => prev.includes(p.id) ? prev.filter(id => id !== p.id) : [...prev, p.id]);
+                                      }}
+                                      className="w-5 h-5 rounded border-2 border-indigo-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                                    />
+                                  </div>
+                                )}
+                                <div className="img-container">
+                                   {p.image_url ? (
+                                      <img src={p.image_url} className="w-full h-full object-contain" referrerPolicy="no-referrer" />
+                                   ) : (
+                                      <div className="text-[10px] text-slate-400 font-black uppercase tracking-tighter">S/ Imagem</div>
+                                   )}
+                                </div>
+                                
+                                <div className="flex-1">
+                                   <h4 className="font-black text-xs md:text-sm uppercase line-clamp-2 h-9 leading-tight mb-2">{p.nome}</h4>
+                                   <div className="flex flex-wrap gap-1">
+                                      <span className="text-[9px] font-black text-indigo-700 bg-indigo-50 px-2 py-1 rounded border border-indigo-200">{formatSKU(p.sku_principal)}</span>
+                                      {(p.extras || "").split(',').filter(s => s.trim()).map((v, idx) => (
+                                        <span key={idx} className="text-[9px] font-bold text-slate-500 bg-slate-100 px-2 py-1 rounded border border-slate-200">
+                                          {v.trim()}
+                                        </span>
+                                      ))}
+                                   </div>
+                                </div>
+
+                                <div className="pt-3 border-t border-slate-100">
+                                   <div className="mb-3 flex gap-4">
+                                      <div className="text-left">
+                                         <p className="text-indigo-600 text-[10px] font-black uppercase mb-1">NÍVEL</p>
+                                         <div className="loc-highlight">
+                                            N{p.nivel}
+                                         </div>
+                                      </div>
+                                      <div className="text-left">
+                                         <p className="text-emerald-600 text-[10px] font-black uppercase mb-1">ÚLT. CONT.</p>
+                                         <div className="loc-highlight !bg-emerald-50 !text-emerald-700 !border-emerald-200">
+                                            {p.ultima_contagem ?? 0}
+                                         </div>
+                                      </div>
+                                   </div>
+                                   
+                                   <div className="flex flex-wrap gap-2">
+                                      <button onClick={() => { setEditItem(p); setClonedProduct(null); setShowProdModal(true); }} className="btn-action btn-edit flex-[2]">
+                                        <Icons.Pencil size={14} strokeWidth={2.5} /> EDITAR
+                                      </button>
+                                      <button onClick={() => { setEditItem(null); setClonedProduct(p); setShowProdModal(true); }} className="btn-action btn-history flex-[2] bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border-indigo-200">
+                                        <Icons.Copy size={14} strokeWidth={2.5} /> CLONAR P/ NOVA POSIÇÃO
+                                      </button>
+                                      <button onClick={() => setShowHistoryModal(p.id)} className="btn-action btn-history flex-1 bg-slate-100 text-slate-600 hover:bg-slate-200 border-slate-200">
+                                        <Icons.History size={14} strokeWidth={2.5} /> HISTÓRICO
+                                      </button>
+                                   </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 md:gap-6">
+                      {filtered.map(p => {
+                        const rua = streets.find(s => String(s.id) === String(p.id_rua));
+                        return (
+                          <div key={p.id} className={`card-neo p-4 md:p-6 flex flex-col gap-3 border-2 transition-all relative ${selectedIds.includes(p.id) ? 'border-indigo-500 bg-indigo-50/30' : 'border-slate-100 hover:border-indigo-200'}`}>
+                            {isTransferMode && (
+                              <div className="absolute top-2 right-2 z-10">
+                                <input 
+                                  type="checkbox" 
+                                  checked={selectedIds.includes(p.id)} 
+                                  onChange={() => {
+                                    setSelectedIds(prev => prev.includes(p.id) ? prev.filter(id => id !== p.id) : [...prev, p.id]);
+                                  }}
+                                  className="w-5 h-5 rounded border-2 border-indigo-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                                />
+                              </div>
+                            )}
+                            <div className="img-container">
+                               {p.image_url ? (
+                                  <img src={p.image_url} className="w-full h-full object-contain" referrerPolicy="no-referrer" />
+                               ) : (
+                                  <div className="text-[10px] text-slate-400 font-black uppercase tracking-tighter">S/ Imagem</div>
+                               )}
+                            </div>
+                            
+                            <div className="flex-1">
+                               <h4 className="font-black text-xs md:text-sm uppercase line-clamp-2 h-9 leading-tight mb-2">{p.nome}</h4>
+                               <div className="flex flex-wrap gap-1">
+                                  <span className="text-[9px] font-black text-indigo-700 bg-indigo-50 px-2 py-1 rounded border border-indigo-200">{formatSKU(p.sku_principal)}</span>
+                                  {(p.extras || "").split(',').filter(s => s.trim()).map((v, idx) => (
+                                    <span key={idx} className="text-[9px] font-bold text-slate-500 bg-slate-100 px-2 py-1 rounded border border-slate-200">
+                                      {v.trim()}
+                                    </span>
+                                  ))}
+                               </div>
+                            </div>
+
+                            <div className="pt-3 border-t border-slate-100">
+                               <div className="mb-3 flex gap-4">
+                                  {rua ? (
+                                     <div className="text-left">
+                                        <p className="text-indigo-600 text-xs font-black uppercase mb-1">RUA {rua.nome} {p.lado ? `(LADO ${p.lado})` : ''}</p>
+                                        <div className="flex gap-4">
+                                           <div className="loc-highlight text-2xl py-3">
+                                              P{p.numero} <span className="text-slate-200">/</span> N{p.nivel}
+                                           </div>
+                                           <div className="loc-highlight !bg-emerald-50 !text-emerald-700 !border-emerald-200 text-2xl py-3 px-6">
+                                              <span className="text-[8px] block opacity-50">ÚLT. CONT.</span>
+                                              {p.ultima_contagem ?? 0}
+                                           </div>
+                                        </div>
+                                     </div>
+                                  ) : <span className="text-amber-600 font-black uppercase text-xs italic">Não alocado</span>}
+                               </div>
+                               
+                               <div className="flex flex-wrap gap-2">
+                                  <button onClick={() => { setEditItem(p); setClonedProduct(null); setShowProdModal(true); }} className="btn-action btn-edit flex-[2]">
+                                    <Icons.Pencil size={14} strokeWidth={2.5} /> EDITAR
+                                  </button>
+                                  <button onClick={() => { setEditItem(null); setClonedProduct(p); setShowProdModal(true); }} className="btn-action btn-history flex-[2] bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border-indigo-200">
+                                    <Icons.Copy size={14} strokeWidth={2.5} /> CLONAR P/ NOVA POSIÇÃO
+                                  </button>
+                                  <button onClick={() => setShowHistoryModal(p.id)} className="btn-action btn-history flex-1 bg-slate-100 text-slate-600 hover:bg-slate-200 border-slate-200">
+                                    <Icons.History size={14} strokeWidth={2.5} /> HISTÓRICO
+                                  </button>
+                               </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                      {filtered.length === 0 && <div className="col-span-full py-10 text-center text-slate-400 font-bold uppercase text-xs">Nenhum produto encontrado</div>}
+                    </div>
+                  )}
+               </div>
+            </div>
+          )}
+
+          {/* Barra de Ações em Massa */}
+          {selectedIds.length > 0 && !showBulkModal && (
+            <div className="fixed bottom-20 md:bottom-8 left-1/2 -translate-x-1/2 z-[100] w-[90%] max-w-2xl">
+              <div className="bg-slate-900 text-white p-4 rounded-2xl shadow-2xl flex items-center justify-between gap-4 border border-white/10">
+                <div className="flex items-center gap-3">
+                  <div className="bg-indigo-500 text-white w-8 h-8 rounded-full flex items-center justify-center font-black text-xs">
+                    {selectedIds.length}
+                  </div>
+                  <span className="text-[10px] font-black uppercase tracking-widest hidden sm:inline">Selecionados</span>
+                </div>
+                <div className="flex gap-2">
+                  <button onClick={() => setShowBulkModal(true)} className="bg-white text-slate-900 px-4 py-2 rounded-xl font-black text-[10px] uppercase flex items-center gap-2 hover:bg-indigo-50 transition-colors">
+                    <Icons.Move size={14} strokeWidth={2.5} /> TRANSFERIR
+                  </button>
+                  <button onClick={() => { setSelectedIds([]); setIsTransferMode(false); }} className="bg-slate-800 text-slate-400 px-4 py-2 rounded-xl font-black text-[10px] uppercase hover:text-white transition-colors">
+                    CANCELAR
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Modal de Ação em Massa */}
+          {showBulkModal && (
+            <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[200] flex items-center justify-center p-4">
+              <div className="bg-white w-full max-w-md rounded-3xl shadow-2xl overflow-hidden animate-in fade-in zoom-in duration-200">
+                <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50">
+                  <h3 className="text-xl font-black uppercase italic tracking-tighter text-slate-900">Transferência em Massa</h3>
+                  <button onClick={() => setShowBulkModal(false)} className="text-slate-400 hover:text-slate-600">
+                    <Icons.X size={24} strokeWidth={2.5} />
+                  </button>
+                </div>
+                <div className="p-6 space-y-6">
+                  <p className="text-xs font-bold text-slate-500 uppercase">Defina o novo endereço para os {selectedIds.length} itens selecionados:</p>
+                  
+                  <div className="space-y-4">
+                    <div>
+                      <label className="text-[10px] font-black text-indigo-600 uppercase mb-1 block">Rua de Destino</label>
+                      <select 
+                        value={bulkDest.id_rua} 
+                        onChange={e => setBulkDest({...bulkDest, id_rua: e.target.value})}
+                        className="w-full p-4 rounded-2xl border-2 border-slate-100 font-bold focus:border-indigo-500 outline-none transition-all"
+                      >
+                        <option value="">REMOVER ENDEREÇO (PENDENTE)</option>
+                        {streets.map(s => <option key={s.id} value={s.id}>{s.nome}</option>)}
+                      </select>
+                    </div>
+
+                    {bulkDest.id_rua && (
+                      <div className="grid grid-cols-3 gap-3">
+                        <div>
+                          <label className="text-[10px] font-black text-indigo-600 uppercase mb-1 block">Posição</label>
+                          <input 
+                            type="number" 
+                            min="1"
+                            placeholder="P"
+                            value={bulkDest.numero}
+                            onChange={e => setBulkDest({...bulkDest, numero: e.target.value})}
+                            className="w-full p-4 rounded-2xl border-2 border-slate-100 font-bold focus:border-indigo-500 outline-none transition-all"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-black text-indigo-600 uppercase mb-1 block">Lado</label>
+                          <select 
+                            value={bulkDest.lado}
+                            onChange={e => setBulkDest({...bulkDest, lado: e.target.value})}
+                            className="w-full p-4 rounded-2xl border-2 border-slate-100 font-bold focus:border-indigo-500 outline-none transition-all"
+                          >
+                            <option value="A">LADO A</option>
+                            <option value="B">LADO B</option>
+                            <option value="">SEM LADO</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-black text-indigo-600 uppercase mb-1 block">Nível</label>
+                          <input 
+                            type="number" 
+                            min="0"
+                            placeholder="N"
+                            value={bulkDest.nivel}
+                            onChange={e => setBulkDest({...bulkDest, nivel: e.target.value})}
+                            className="w-full p-4 rounded-2xl border-2 border-slate-100 font-bold focus:border-indigo-500 outline-none transition-all"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="pt-4 flex flex-col sm:flex-row gap-3">
+                    <button 
+                      onClick={() => setShowBulkModal(false)}
+                      className="flex-1 bg-white text-slate-600 p-4 rounded-2xl font-black uppercase tracking-widest border-2 border-slate-100 hover:bg-slate-50 transition-all"
+                    >
+                      Cancelar
+                    </button>
+                    <button 
+                      onClick={() => {
+                        const updatedProds: Product[] = [];
+                        const newProds = prods.map(p => {
+                          if (selectedIds.includes(p.id)) {
+                            const updated = {
+                              ...p,
+                              id_rua: bulkDest.id_rua || null,
+                              numero: bulkDest.id_rua ? Math.max(1, Number(bulkDest.numero)) : 0,
+                              nivel: bulkDest.id_rua ? Math.max(0, Number(bulkDest.nivel)) : 0,
+                              lado: bulkDest.id_rua ? bulkDest.lado : ''
+                            };
+                            
+                            const ruaOrigem = streets.find(s => s.id === p.id_rua)?.nome || 'N/A';
+                            const ruaDestino = streets.find(s => s.id === updated.id_rua)?.nome || 'N/A';
+                            
+                            recordMovement({
+                              id_produto: p.id,
+                              tipo: 'TRANSFERENCIA',
+                              local_origem: `RUA ${ruaOrigem} - P${p.numero} / N${p.nivel}${p.lado ? ` (${p.lado})` : ''}`,
+                              local_destino: `RUA ${ruaDestino} - P${updated.numero} / N${updated.nivel}${updated.lado ? ` (${updated.lado})` : ''}`,
+                              detalhes: `Transferência em massa (${selectedIds.length} itens)`
+                            });
+                            
+                            updatedProds.push(updated);
+                            return updated;
+                          }
+                          return p;
+                        });
+                        setProds(newProds);
+                        
+                        const updates = selectedIds.map(id => ({
+                          type: 'UPDATE_PRODUCT',
+                          id: id,
+                          payload: newProds.find(p => p.id === id),
+                          timestamp: Date.now()
+                        }));
+                        setQueue(prev => [...prev, ...updates]);
+                        
+                        setSelectedIds([]);
+                        setIsTransferMode(false);
+                        setShowBulkModal(false);
+                        setBulkDest({ id_rua: '', numero: '', nivel: '', lado: '' });
+                        showToast(`${selectedIds.length} itens atualizados com sucesso!`);
+                      }}
+                      className="flex-1 bg-indigo-600 text-white p-4 rounded-2xl font-black uppercase tracking-widest hover:bg-indigo-700 transition-all shadow-lg shadow-indigo-200"
+                    >
+                      Confirmar Alteração
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {showPickingModal && (
+            <PickingModal 
+              items={pickingOrderItems} 
+              streets={streets} 
+              onClose={() => setShowPickingModal(false)} 
+              onUpdateProduct={(p) => {
+                  setProds(prev => prev.map(prod => prod.id === p.id ? p : prod));
+                  setQueue(prev => [...prev, { type: 'UPDATE_PRODUCT', id: p.id, payload: p, timestamp: Date.now() }]);
+                  showToast("Produto alocado com sucesso!");
+              }}
+            />
+          )}
+          {showProdModal && (
+            <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[300] flex items-center justify-center p-4">
+              <div className="bg-white w-full max-w-xl rounded-[2rem] shadow-2xl overflow-hidden animate-in fade-in zoom-in duration-200 flex flex-col max-h-[90vh]">
+                <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50">
+                  <h3 className="text-xl font-black uppercase italic tracking-tighter text-slate-900">{editItem ? 'Editar Produto' : clonedProduct ? 'Nova Posição' : 'Novo Cadastro'}</h3>
+                  <button onClick={() => { setShowProdModal(false); setEditItem(null); setClonedProduct(null); setRawText(""); }} className="text-slate-400 hover:text-slate-600">
+                    <Icons.X size={24} strokeWidth={2.5} />
+                  </button>
+                </div>
+                <div className="p-6 overflow-y-auto custom-scrollbar">
+                  {/* AI Section */}
+                  {!editItem && (
+                    <div className="mb-6 space-y-4">
+                      <div className="p-4 bg-indigo-50 rounded-2xl border-2 border-indigo-100 border-dashed">
+                        <div className="flex items-center justify-between mb-3">
+                          <p className="text-[10px] font-black text-indigo-600 uppercase flex items-center gap-2">
+                            <Icons.Sparkles size={14} strokeWidth={2.5} /> Leitura de Código & IA (Google Gemini)
+                          </p>
+                        </div>
+                        <div className="flex gap-3 w-full">
+                          <label className="flex-1 flex flex-col items-center justify-center h-28 border-2 border-indigo-200 border-dashed rounded-xl cursor-pointer bg-white hover:bg-indigo-50 transition-all">
+                            {aiLoading ? (
+                              <Icons.RefreshCw className="w-6 h-6 mb-2 text-indigo-500 animate-spin" strokeWidth={2.5} />
+                            ) : (
+                              <Icons.Camera className="w-6 h-6 mb-2 text-indigo-500" strokeWidth={2.5} />
+                            )}
+                            <p className="text-[10px] font-bold text-slate-500 uppercase text-center px-2">
+                              {aiLoading ? "Analisando..." : "Tirar Foto"}
+                            </p>
+                            <input type="file" className="hidden" accept="image/*" capture="environment" onChange={handleAiAnalysis} disabled={aiLoading} />
+                          </label>
+                          <label className="flex-1 flex flex-col items-center justify-center h-28 border-2 border-indigo-200 border-dashed rounded-xl cursor-pointer bg-white hover:bg-indigo-50 transition-all">
+                            {aiLoading ? (
+                              <Icons.RefreshCw className="w-6 h-6 mb-2 text-indigo-500 animate-spin" strokeWidth={2.5} />
+                            ) : (
+                              <Icons.Image className="w-6 h-6 mb-2 text-indigo-500" strokeWidth={2.5} />
+                            )}
+                            <p className="text-[10px] font-bold text-slate-500 uppercase text-center px-2">
+                              {aiLoading ? "Analisando..." : "Galeria"}
+                            </p>
+                            <input type="file" className="hidden" accept="image/*" onChange={handleAiAnalysis} disabled={aiLoading} />
+                          </label>
+                        </div>
+                      </div>
+
+                      {rawText && (
+                        <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200">
+                          <p className="text-[10px] font-black text-slate-400 uppercase mb-2">Texto Extraído (OCR):</p>
+                          <p className="text-[10px] font-medium text-slate-600 leading-relaxed max-h-24 overflow-y-auto custom-scrollbar">
+                            {rawText}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <form onSubmit={(e) => {
+                    e.preventDefault();
+                    const fd = new FormData(e.currentTarget);
+                    const oldItem = editItem;
+                    
+                    const newSku = String(fd.get('s')).trim();
+                    const newName = String(fd.get('n')).trim();
+                    const targetRua = fd.get('r') ? String(fd.get('r')) : null;
+                    const targetNum = fd.get('r') ? Math.max(1, Number(fd.get('num'))) : 0;
+                    const targetNiv = fd.get('r') ? Math.max(0, Number(fd.get('niv'))) : 0;
+                    const targetLado = fd.get('r') ? String(fd.get('lado') || 'A') : '';
+                    
+                    // Check if the EXACT SAME product is already in the EXACT SAME position
+                    const exactDuplicate = prods.find(prod => 
+                      prod.sku_principal.trim().toLowerCase() === newSku.toLowerCase() && 
+                      prod.id_rua === targetRua &&
+                      prod.numero === targetNum &&
+                      prod.nivel === targetNiv &&
+                      prod.lado === targetLado &&
+                      prod.id !== oldItem?.id &&
+                      !prod.nome.startsWith('[EXCLUÍDO]')
+                    );
+                    
+                    if (exactDuplicate) {
+                      showToast("Erro: Este produto já está cadastrado nesta exata posição!");
+                      return;
+                    }
+
+                    const idToSave = editItem ? editItem.id : (clonedProduct ? `p_${Date.now()}_clone` : `p_${Date.now()}`);
+                    const newUc = Math.max(0, Number(fd.get('uc') || 0));
+                    
+                    const p: Product = {
+                      id: idToSave,
+                      nome: newName, 
+                      sku_principal: newSku,
+                      extras: String(fd.get('vinc') || ''),
+                      id_rua: targetRua, 
+                      numero: targetNum,
+                      nivel: targetNiv, 
+                      lado: targetLado,
+                      image_url: String(fd.get('img')),
+                      ultima_contagem: newUc,
+                      id_bling: editItem?.id_bling || clonedProduct?.id_bling,
+                      estoque_bling: editItem?.estoque_bling || clonedProduct?.estoque_bling
+                    };
+
+                    const instancesToUpdate = prods.filter(prod => prod.sku_principal === newSku && prod.id !== idToSave && !prod.nome.startsWith('[EXCLUÍDO]'));
+                    
+                    const updatedInstances = instancesToUpdate.map(inst => ({
+                        ...inst,
+                        nome: newName,
+                        extras: p.extras,
+                        image_url: p.image_url,
+                        ultima_contagem: newUc,
+                        id_bling: p.id_bling,
+                        estoque_bling: p.estoque_bling
+                    }));
+
+                    setProds(prev => {
+                       const withoutCurrent = prev.filter(x => x.id !== p.id && x.sku_principal !== newSku);
+                       const existingOfSameSku = prev.filter(x => x.sku_principal === newSku && x.id !== p.id && !x.nome.startsWith('[EXCLUÍDO]'));
+                       const updatedExisting = existingOfSameSku.map(inst => ({
+                            ...inst,
+                            nome: newName,
+                            extras: p.extras,
+                            image_url: p.image_url,
+                            ultima_contagem: newUc,
+                            id_bling: p.id_bling,
+                            estoque_bling: p.estoque_bling
+                       }));
+                       return [p, ...updatedExisting, ...withoutCurrent];
+                    });
+                    
+                    const newQueueItems = [{ type: 'UPDATE_PRODUCT', id: p.id, payload: p, timestamp: Date.now() }];
+                    for (const inst of updatedInstances) {
+                        newQueueItems.push({ type: 'UPDATE_PRODUCT', id: inst.id, payload: inst, timestamp: Date.now() });
+                    }
+                    setQueue(prev => [...prev, ...newQueueItems]);
+
+                    if (oldItem) {
+                      const ruaOrigem = streets.find(s => s.id === oldItem.id_rua)?.nome || 'N/A';
+                      const ruaDestino = streets.find(s => s.id === p.id_rua)?.nome || 'N/A';
+                      
+                      if (oldItem.id_rua !== p.id_rua || oldItem.numero !== p.numero || oldItem.nivel !== p.nivel || oldItem.lado !== p.lado) {
+                         recordMovement({
+                           id_produto: p.id,
+                           nome_produto: p.nome,
+                           sku_produto: p.sku_principal,
+                           tipo: 'TRANSFERENCIA',
+                           local_origem: `RUA ${ruaOrigem} - P${oldItem.numero} / N${oldItem.nivel}${oldItem.lado ? ` (${oldItem.lado})` : ''}`,
+                           local_destino: `RUA ${ruaDestino} - P${p.numero} / N${p.nivel}${p.lado ? ` (${p.lado})` : ''}`,
+                           detalhes: `Transferência manual via edição`
+                         });
+                      }
+                      if (oldItem.ultima_contagem !== p.ultima_contagem) {
+                        recordMovement({
+                          id_produto: p.id,
+                          nome_produto: p.nome,
+                          sku_produto: p.sku_principal,
+                          tipo: 'CONTAGEM',
+                          quantidade: p.ultima_contagem,
+                          quantidade_anterior: oldItem.ultima_contagem || 0,
+                          detalhes: `Ajuste de estoque: ${oldItem.ultima_contagem || 0} → ${p.ultima_contagem || 0}`
+                        });
+                      }
+                      const changes = [];
+                      if (oldItem.nome !== p.nome) changes.push(`Nome: "${oldItem.nome}" → "${p.nome}"`);
+                      if (oldItem.sku_principal !== p.sku_principal) changes.push(`SKU: ${oldItem.sku_principal} → ${p.sku_principal}`);
+                      if (oldItem.extras !== p.extras) changes.push(`Vínculos alterados`);
+                      if (oldItem.image_url !== p.image_url) changes.push(`Imagem alterada`);
+                      
+                      if (changes.length > 0) {
+                        recordMovement({
+                          id_produto: p.id,
+                          nome_produto: p.nome,
+                          sku_produto: p.sku_principal,
+                          tipo: 'EDIÇÃO',
+                          detalhes: `Campos alterados: ${changes.join(' | ')}`
+                        });
+                      }
+                    } else {
+                      const ruaDestino = streets.find(s => s.id === p.id_rua)?.nome || 'N/A';
+                      recordMovement({
+                        id_produto: p.id,
+                        nome_produto: p.nome,
+                        sku_produto: p.sku_principal,
+                        tipo: 'ENTRADA',
+                        local_destino: `RUA ${ruaDestino} - P${p.numero} / N${p.nivel}${p.lado ? ` (${p.lado})` : ''}`,
+                        detalhes: `Cadastro inicial do produto`
+                      });
+                    }
+                    setEditItem(null); setShowProdModal(false); setClonedProduct(null); setRawText("");
+                    showToast(editItem ? 'Produto atualizado' : 'Produto cadastrado');
+                  }} className="space-y-4">
+                     {/* Logic to determine if this is a clone */}
+                     {(() => {
+                        const instances = prods.filter(p => !p.nome.startsWith('[EXCLUÍDO]') && p.sku_principal === (editItem?.sku_principal || clonedProduct?.sku_principal || ''));
+                        const sortedInstances = [...instances].sort((a,b) => a.id.localeCompare(b.id));                
+                        const isClone = (editItem && editItem.id !== sortedInstances[0]?.id) || !!clonedProduct;
+                        
+                        return (
+                          <>
+                             {isClone && sortedInstances[0] && (
+                               <div className="p-4 mb-4 bg-amber-50 border border-amber-200 rounded-xl space-y-2">
+                                 <p className="text-[10px] uppercase font-black text-amber-800">⚠️ Este é um produto clonado.</p>
+                                 <button type="button" onClick={() => { 
+                                     setEditItem(sortedInstances[0]);
+                                     setClonedProduct(null);
+                                 }} className="w-full text-center px-4 py-2 bg-amber-500 text-white text-[10px] font-black rounded-lg hover:bg-amber-600 uppercase">
+                                     Editar Anúncio Principal
+                                 </button>
+                               </div>
+                             )}
+                             {((editItem || clonedProduct) && prods.filter(p => p.sku_principal === (editItem?.sku_principal || clonedProduct?.sku_principal) && p.id !== (editItem?.id || clonedProduct?.id) && !p.nome.startsWith('[EXCLUÍDO]')).length > 0) && (
+                               <div className="p-4 bg-indigo-50 border border-indigo-200 rounded-xl space-y-2">
+                                 <label className="font-bold text-[10px] uppercase text-indigo-800">Produtos Vinculados</label>
+                                 <div className="flex flex-wrap gap-2">
+                                   {prods.filter(p => p.sku_principal === (editItem?.sku_principal || clonedProduct?.sku_principal) && p.id !== (editItem?.id || clonedProduct?.id) && !p.nome.startsWith('[EXCLUÍDO]')).map(p => (
+                                     <button key={p.id} type="button" onClick={() => { 
+                                       setEditItem(p); 
+                                       setClonedProduct(null);                
+                                     }} className="px-3 py-1 bg-white text-indigo-700 text-[10px] font-bold rounded-lg border border-indigo-200 hover:bg-indigo-100">
+                                       RUA: {streets.find(s => String(s.id) === String(p.id_rua))?.nome || 'N/A'} - P: {p.numero}
+                                     </button>
+                                   ))}
+                                 </div>
+                               </div>
+                             )}
+                             <div className="space-y-1">
+                               <label className="font-bold text-[10px] uppercase ml-1">Descrição</label>
+                               <input ref={nomeRef} name="n" defaultValue={editItem?.nome || clonedProduct?.nome} readOnly={isClone} placeholder="Ex: Torneira Lavatório" required className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500' : ''}`} />
+                             </div>
+                             <div className="space-y-1">
+                               <label className="font-bold text-[10px] uppercase ml-1">Outros SKUs Vinculados (Separados por vírgula)</label>
+                               <input ref={extrasRef} name="vinc" defaultValue={editItem?.extras || clonedProduct?.extras} readOnly={isClone} placeholder="Ex: SKU1, SKU2, SKU3" className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500' : ''}`} />
+                             </div>
+                             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                                <div className="space-y-1">
+                                  <label className="font-bold text-[10px] uppercase ml-1">Código SKU</label>
+                                  <input ref={skuRef} name="s" defaultValue={editItem?.sku_principal || clonedProduct?.sku_principal} readOnly={isClone} placeholder="Código" required className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500' : ''}`} />
+                                </div>
+                                <div className="space-y-1">
+                                  <label className="font-bold text-[10px] uppercase ml-1">Última Contagem</label>
+                                  <input name="uc" type="number" min="0" defaultValue={editItem?.ultima_contagem ?? clonedProduct?.ultima_contagem ?? 0} readOnly={isClone} onFocus={(e) => isClone && e.target.blur()} placeholder="Qtd" className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
+                                </div>
+                                <div className="space-y-1">
+                                  <label className="font-bold text-[10px] uppercase ml-1">Link da Imagem</label>
+                                  <input name="img" defaultValue={editItem?.image_url || clonedProduct?.image_url} readOnly={isClone} placeholder="https://..." className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500' : ''}`} />
+                                </div>
+                             </div>
+                          </>
+                        );
+                     })()}
+                     
+                     <div className="p-6 md:p-8 bg-slate-900 rounded-2xl space-y-5 text-white">
+                        <p className="text-[10px] font-black uppercase text-indigo-100 flex items-center gap-2">
+                           <Icons.MapPin size={14} color="#818cf8" strokeWidth={2.5} /> Localização
+                        </p>
+                        <select name="r" defaultValue={editItem?.id_rua || clonedProduct?.id_rua || ""} className="w-full bg-slate-800 text-white border-slate-700 rounded-xl">
+                           <option value="">Escolher Rua...</option>
+                           {sortedStreets.map(s => <option key={s.id} value={s.id}>RUA {s.nome}</option>)}
+                        </select>
+                        <div className="grid grid-cols-3 gap-4">
+                           <div className="space-y-1">
+                              <label className="text-indigo-300 text-[10px] ml-1 uppercase font-bold">Posição (P)</label>
+                              <input name="num" type="number" min="1" defaultValue={editItem?.numero || clonedProduct?.numero} className="w-full bg-slate-800 text-white border-slate-700 rounded-xl" />
+                            </div>
+                            <div className="space-y-1">
+                               <label className="text-indigo-300 text-[10px] ml-1 uppercase font-bold">Lado</label>
+                               <select name="lado" defaultValue={editItem?.lado || clonedProduct?.lado || 'A'} className="w-full bg-slate-800 text-white border-slate-700 rounded-xl">
+                                  <option value="A">LADO A</option>
+                                  <option value="B">LADO B</option>
+                                  <option value="">SEM LADO (PALETE)</option>
+                               </select>
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-indigo-300 text-[10px] ml-1 uppercase font-bold">Nível (N)</label>
+                              <input name="niv" type="number" min="0" defaultValue={editItem?.nivel || clonedProduct?.nivel} className="w-full bg-slate-800 text-white border-slate-700 rounded-xl" />
+                           </div>
+                        </div>
+                     </div>
+                     <div className="flex flex-col gap-3 pt-2">
+                        {editItem && currentUser?.role === 'admin' && editItem.ultima_contagem !== undefined && parseFloat(String(editItem.id_bling || 0)) > 0 && (
+                          <button 
+                            type="button"
+                            onClick={() => {
+                               const ucInput = document.querySelector('input[name="uc"]') as HTMLInputElement;
+                               const currentUc = ucInput ? parseFloat(ucInput.value) : editItem.ultima_contagem;
+                               handleSyncItemBling(editItem, currentUc);
+                            }} 
+                            disabled={syncingItemId === editItem.id}
+                            className={`w-full text-white rounded-xl py-4 font-black text-[10px] md:text-sm transition-all flex items-center justify-center gap-2 disabled:opacity-50 ${syncingItemId === editItem.id ? 'bg-slate-400' : 'bg-emerald-500 hover:bg-emerald-600 shadow-emerald-500/20 shadow-lg'}`}
+                          >
+                            {syncingItemId === editItem.id ? <Icons.Loader size={16} className="animate-spin" /> : <Icons.RefreshCw size={16} />}
+                            ENVIAR BALANÇO PARA O BLING
+                          </button>
+                        )}
+                        <div className="flex gap-3">
+                           {editItem && (
+                             <button type="button" onClick={() => {
+                            confirmAction(`Deseja excluir ${editItem.nome}?`, () => {
+                              recordMovement({
+                                id_produto: editItem.id,
+                                tipo: 'EXCLUÍDO',
+                                local_origem: editItem.id_rua ? `RUA ${streets.find(s => s.id === editItem.id_rua)?.nome} - P${editItem.numero} / N${editItem.nivel}` : 'N/A',
+                                detalhes: `Removido do estoque`
+                              });
+                              setProds(prev => prev.map(x => String(x.id) === String(editItem.id) ? { ...x, nome: '[EXCLUÍDO] ' + x.nome, id_rua: null, numero: 0, nivel: 0, lado: '' } : x)); 
+                              setQueue(prev => [...prev, { type: 'DELETE_PRODUCT', id: editItem.id, payload: editItem, timestamp: Date.now() }]);
+                              setShowProdModal(false);
+                              setEditItem(null);
+                              setRawText("");
+                              showToast('Produto removido localmente');
+                            });
+                          }} className="flex-1 py-4 font-black uppercase text-[10px] bg-rose-50 text-rose-600 border-2 border-rose-100 rounded-xl hover:bg-rose-100 transition-colors flex items-center justify-center gap-2">
+                            <Icons.Trash2 size={14} strokeWidth={2.5} /> EXCLUIR
+                          </button>
+                        )}
+                        <button type="button" onClick={() => { setShowProdModal(false); setEditItem(null); setClonedProduct(null); setRawText(""); }} className="flex-1 py-4 font-black uppercase text-[10px] bg-white border-2 border-slate-200 rounded-xl hover:bg-slate-50 transition-colors">CANCELAR</button>
+                        <button type="submit" className="flex-[2] bg-indigo-600 text-white py-4 font-black uppercase text-[10px] rounded-xl shadow-lg hover:bg-indigo-700 transition-colors">SALVAR PRODUTO</button>
+                        </div>
+                     </div>
+                  </form>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {showUserHistory && (
+            <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[300] flex items-center justify-center p-4">
+              <div className="bg-white w-full max-w-2xl rounded-[2rem] shadow-2xl overflow-hidden animate-in fade-in zoom-in duration-200 flex flex-col max-h-[90vh]">
+                <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50">
+                  <div>
+                    <h3 className="text-lg font-black uppercase text-slate-900">Histórico de Ações</h3>
+                    <p className="text-[10px] font-bold text-slate-400 uppercase">
+                      Usuário: {showUserHistory.nome} ({showUserHistory.email})
+                    </p>
+                  </div>
+                  <button onClick={() => setShowUserHistory(null)} className="p-2 hover:bg-slate-200 rounded-full transition-colors">
+                    <Icons.X size={20} />
+                  </button>
+                </div>
+                <div className="bg-slate-50 border-b border-slate-100 p-4">
+                  <div className="flex items-center justify-between mb-3">
+                    <div className="flex items-center gap-2">
+                      <Icons.Filter size={12} className="text-slate-400" />
+                      <span className="text-[9px] font-black uppercase tracking-widest text-slate-500">Filtros</span>
+                    </div>
+                    {(historyStart || historyEnd || userHistorySku || historyType !== 'all') && (
+                      <button 
+                        onClick={() => { setHistoryStart(''); setHistoryEnd(''); setUserHistorySku(''); setHistoryType('all'); }}
+                        className="flex items-center gap-1 px-2 py-1 bg-rose-50 text-rose-600 text-[9px] font-black uppercase rounded-lg border border-rose-100 hover:bg-rose-100 transition-all active:scale-95"
+                      >
+                        <Icons.Trash2 size={10} />
+                        Limpar
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                    <div className="space-y-1">
+                      <label className="text-[8px] font-bold text-slate-400 uppercase ml-1">Tipo de Ação</label>
+                      <select 
+                        value={historyType} 
+                        onChange={e => setHistoryType(e.target.value)} 
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold focus:border-indigo-500 outline-none transition-all text-[10px] uppercase"
+                      >
+                        <option value="all">TODOS OS TIPOS</option>
+                        <option value="ENTRADA">ENTRADA</option>
+                        <option value="SAIDA">SAÍDA</option>
+                        <option value="TRANSFERENCIA">TRANSFERÊNCIA</option>
+                        <option value="CONTAGEM">CONTAGEM</option>
+                        <option value="EDIÇÃO">EDIÇÃO</option>
+                        <option value="EXCLUÍDO">EXCLUÍDO</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[8px] font-bold text-slate-400 uppercase ml-1">SKU ou Nome</label>
+                      <input 
+                        type="text" 
+                        placeholder="Buscar por SKU ou Nome..."
+                        value={userHistorySku} 
+                        onChange={e => setUserHistorySku(e.target.value)} 
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold focus:border-indigo-500 outline-none transition-all text-[10px]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[8px] font-bold text-slate-400 uppercase ml-1">Início</label>
+                      <input 
+                        type="datetime-local" 
+                        value={historyStart} 
+                        onChange={e => setHistoryStart(e.target.value)} 
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold focus:border-indigo-500 outline-none transition-all text-[10px]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[8px] font-bold text-slate-400 uppercase ml-1">Fim</label>
+                      <input 
+                        type="datetime-local" 
+                        value={historyEnd} 
+                        onChange={e => setHistoryEnd(e.target.value)} 
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold focus:border-indigo-500 outline-none transition-all text-[10px]"
+                      />
+                    </div>
+                  </div>
+                </div>
+                <div className="flex-1 overflow-y-auto p-6 space-y-4 custom-scrollbar">
+                  {(() => {
+                    const filteredUserHistory = movements.filter(m => {
+                      const matchesUser = m.id_usuario === showUserHistory.id || 
+                                          m.usuario === showUserHistory.nome || 
+                                          m.usuario === showUserHistory.email;
+                      const matchesDate = (!historyStart || m.data_hora >= new Date(historyStart).getTime()) &&
+                                         (!historyEnd || m.data_hora <= new Date(historyEnd).getTime());
+                      const matchesType = historyType === 'all' || m.tipo === historyType;
+                      const product = prods.find(p => p.id === m.id_produto);
+                      const searchLower = userHistorySku.toLowerCase();
+                      const matchesSku = !userHistorySku || 
+                                         (product?.sku_principal?.toLowerCase()?.includes(searchLower)) ||
+                                         (product?.nome?.toLowerCase()?.includes(searchLower)) ||
+                                         (m.sku_produto?.toLowerCase()?.includes(searchLower)) ||
+                                         (m.nome_produto?.toLowerCase()?.includes(searchLower));
+                      return matchesUser && matchesDate && matchesSku && matchesType;
+                    }).sort((a, b) => b.data_hora - a.data_hora);
+
+                    const groupedUserHistory = filteredUserHistory.map(m => ({
+                      id: m.id,
+                      tipo: m.tipo,
+                      usuario: m.usuario,
+                      local_origem: m.local_origem,
+                      local_destino: m.local_destino,
+                      data_hora: m.data_hora,
+                      detalhes: m.detalhes,
+                      movements: [m]
+                    }));
+
+                    groupedUserHistory.sort((a, b) => b.data_hora - a.data_hora);
+
+                      return groupedUserHistory.length > 0 ? (
+                        groupedUserHistory.map(group => {
+                          return (
+                            <div key={group.id} className="p-4 rounded-2xl border border-slate-100 bg-slate-50 space-y-3">
+                              <div className="flex justify-between items-start">
+                                <div className="flex flex-col gap-2">
+                                  <div className="flex items-center gap-2">
+                                    <span className={`text-[10px] font-black px-2 py-1 rounded-lg uppercase w-fit ${
+                                      group.tipo === 'ENTRADA' ? 'bg-emerald-100 text-emerald-700' :
+                                      group.tipo === 'SAIDA' ? 'bg-rose-100 text-rose-700' :
+                                      group.tipo === 'EXCLUÍDO' ? 'bg-rose-600 text-white' :
+                                      group.tipo === 'CONTAGEM' ? 'bg-amber-100 text-amber-700' :
+                                      group.tipo === 'EDIÇÃO' ? 'bg-sky-100 text-sky-700' :
+                                      'bg-indigo-100 text-indigo-700'
+                                    }`}>
+                                      {group.tipo}
+                                    </span>
+                                  </div>
+                                </div>
+                                <span className="text-[10px] font-bold text-slate-400">
+                                  {new Date(group.data_hora).toLocaleString('pt-BR')}
+                                </span>
+                              </div>
+
+                              <div className="bg-white rounded-xl p-3 border border-slate-100">
+                                <div className="space-y-2">
+                                {group.movements.map(m => {
+                                  const product = prods.find(p => p.id === m.id_produto);
+                                  const sku = product?.sku_principal || m.sku_produto;
+                                  return (
+                                    <div 
+                                      key={m.id} 
+                                      className={`flex items-center justify-between ${sku ? 'cursor-pointer hover:bg-indigo-50/50 -mx-2 px-2 py-1 rounded-lg transition-colors group' : ''}`}
+                                      onClick={() => sku && goToProduct(sku)}
+                                    >
+                                      <span className={`font-bold text-sm text-slate-800 ${sku ? 'group-hover:text-indigo-600' : ''}`}>
+                                        {product?.nome || m.nome_produto || 'Produto Removido'}
+                                        {sku && <span className="ml-2 text-[10px] text-slate-400 font-bold group-hover:text-indigo-400">({formatSKU(sku)})</span>}
+                                      </span>
+                                      {group.tipo === 'CONTAGEM' && (
+                                        <div className="flex flex-col items-end gap-0.5">
+                                          <span className="text-[10px] font-black bg-amber-100 text-amber-700 px-2 py-0.5 rounded-lg">
+                                            QTD: {m.quantidade}
+                                          </span>
+                                          {m.quantidade_anterior !== undefined && (
+                                            <span className={`text-[8px] font-bold ${
+                                              (m.quantidade || 0) > (m.quantidade_anterior || 0) ? 'text-emerald-600' : 'text-rose-600'
+                                            }`}>
+                                              {(m.quantidade || 0) > (m.quantidade_anterior || 0) ? '+' : ''}
+                                              {(m.quantidade || 0) - (m.quantidade_anterior || 0)} unidades
+                                            </span>
+                                          )}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            <div className="text-xs font-bold text-slate-700">
+                              {group.tipo === 'TRANSFERENCIA' && (
+                                <div className="space-y-1">
+                                  <p className="text-slate-400 uppercase text-[9px]">De: {group.local_origem}</p>
+                                  <p className="text-slate-400 uppercase text-[9px]">Para: {group.local_destino}</p>
+                                </div>
+                              )}
+                              {group.tipo === 'ENTRADA' && (
+                                <p className="text-slate-400 uppercase text-[9px]">Destino: {group.local_destino}</p>
+                              )}
+                              {group.tipo === 'SAIDA' && (
+                                <p className="text-slate-400 uppercase text-[9px]">Origem: {group.local_origem}</p>
+                              )}
+                            </div>
+                            {group.detalhes && (
+                              <p className="text-[10px] text-slate-500 italic border-t border-slate-200 pt-2 mt-2">
+                                {group.detalhes}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })
+                    ) : (
+                      <div className="py-10 text-center text-slate-400 font-bold uppercase text-xs">
+                        Nenhuma ação registrada para este usuário
+                      </div>
+                    );
+                  })()}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {showHistoryModal && (
+            <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[300] flex items-center justify-center p-4">
+              <div className="bg-white w-full max-w-2xl rounded-[2rem] shadow-2xl overflow-hidden animate-in fade-in zoom-in duration-200 flex flex-col max-h-[90vh]">
+                <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50">
+                  <div>
+                    <h3 className="text-lg font-black uppercase text-slate-900">Histórico de Movimentações</h3>
+                    <p className="text-[10px] font-bold text-slate-400 uppercase">
+                      {prods.find(p => p.id === showHistoryModal)?.nome || movements.find(m => m.id_produto === showHistoryModal)?.nome_produto || 'Produto Removido'}
+                    </p>
+                  </div>
+                  <button onClick={() => setShowHistoryModal(null)} className="p-2 hover:bg-slate-200 rounded-full transition-colors">
+                    <Icons.X size={20} />
+                  </button>
+                </div>
+                <div className="bg-slate-50 border-b border-slate-100 p-4">
+                  <div className="flex items-center justify-between mb-3">
+                    <div className="flex items-center gap-2">
+                      <Icons.Filter size={12} className="text-slate-400" />
+                      <span className="text-[9px] font-black uppercase tracking-widest text-slate-500">Filtros</span>
+                    </div>
+                    {(historyStart || historyEnd || historyType !== 'all') && (
+                      <button 
+                        onClick={() => { setHistoryStart(''); setHistoryEnd(''); setHistoryType('all'); }}
+                        className="flex items-center gap-1 px-2 py-1 bg-rose-50 text-rose-600 text-[9px] font-black uppercase rounded-lg border border-rose-100 hover:bg-rose-100 transition-all active:scale-95"
+                      >
+                        <Icons.Trash2 size={10} />
+                        Limpar
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div className="space-y-1">
+                      <label className="text-[8px] font-bold text-slate-400 uppercase ml-1">Tipo de Ação</label>
+                      <select 
+                        value={historyType} 
+                        onChange={e => setHistoryType(e.target.value)} 
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold focus:border-indigo-500 outline-none transition-all text-[10px] uppercase"
+                      >
+                        <option value="all">TODOS OS TIPOS</option>
+                        <option value="ENTRADA">ENTRADA</option>
+                        <option value="SAIDA">SAÍDA</option>
+                        <option value="TRANSFERENCIA">TRANSFERÊNCIA</option>
+                        <option value="CONTAGEM">CONTAGEM</option>
+                        <option value="EDIÇÃO">EDIÇÃO</option>
+                        <option value="EXCLUÍDO">EXCLUÍDO</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[8px] font-bold text-slate-400 uppercase ml-1">Início</label>
+                      <input 
+                        type="datetime-local" 
+                        value={historyStart} 
+                        onChange={e => setHistoryStart(e.target.value)} 
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold focus:border-indigo-500 outline-none transition-all text-[10px]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[8px] font-bold text-slate-400 uppercase ml-1">Fim</label>
+                      <input 
+                        type="datetime-local" 
+                        value={historyEnd} 
+                        onChange={e => setHistoryEnd(e.target.value)} 
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold focus:border-indigo-500 outline-none transition-all text-[10px]"
+                      />
+                    </div>
+                  </div>
+                </div>
+                <div className="flex-1 overflow-y-auto p-6 space-y-4 custom-scrollbar">
+                  {movements.filter(m => {
+                    const matchesProd = m.id_produto === showHistoryModal;
+                    const matchesType = historyType === 'all' || m.tipo === historyType;
+                    const matchesDate = (!historyStart || m.data_hora >= new Date(historyStart).getTime()) &&
+                                       (!historyEnd || m.data_hora <= new Date(historyEnd).getTime());
+                    return matchesProd && matchesType && matchesDate;
+                  }).length > 0 ? (
+                    movements
+                      .filter(m => {
+                        const matchesProd = m.id_produto === showHistoryModal;
+                        const matchesType = historyType === 'all' || m.tipo === historyType;
+                        const matchesDate = (!historyStart || m.data_hora >= new Date(historyStart).getTime()) &&
+                                           (!historyEnd || m.data_hora <= new Date(historyEnd).getTime());
+                        return matchesProd && matchesType && matchesDate;
+                      })
+                      .sort((a, b) => b.data_hora - a.data_hora)
+                      .map(m => {
+                        const product = prods.find(p => p.id === m.id_produto);
+                        const sku = product?.sku_principal || m.sku_produto;
+                        return (
+                          <div key={m.id} className="p-4 rounded-2xl border border-slate-100 bg-slate-50 space-y-2">
+                            <div className="flex justify-between items-start">
+                              <div className="flex flex-col gap-1">
+                                <div 
+                                  className={`flex items-center gap-2 ${sku ? 'cursor-pointer group' : ''}`}
+                                  onClick={() => sku && goToProduct(sku)}
+                                >
+                                  <span className={`text-[10px] font-black px-2 py-1 rounded-lg uppercase w-fit ${
+                                    m.tipo === 'ENTRADA' ? 'bg-emerald-100 text-emerald-700' :
+                                    m.tipo === 'SAIDA' ? 'bg-rose-100 text-rose-700' :
+                                    m.tipo === 'CONTAGEM' ? 'bg-amber-100 text-amber-700' :
+                                    'bg-indigo-100 text-indigo-700'
+                                  }`}>
+                                    {m.tipo}
+                                  </span>
+                                  {sku && (
+                                    <span className="text-[9px] font-black text-indigo-400 uppercase group-hover:text-indigo-600 transition-colors">
+                                      Ver no Estoque
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="text-[9px] font-black text-slate-400 uppercase flex items-center gap-1">
+                                  <Icons.User size={10} /> {m.usuario}
+                                </span>
+                              </div>
+                              <span className="text-[10px] font-bold text-slate-400">
+                                {new Date(m.data_hora).toLocaleString('pt-BR')}
+                              </span>
+                            </div>
+                            <div className="text-xs font-bold text-slate-700">
+                              {m.tipo === 'TRANSFERENCIA' && (
+                                <div className="space-y-1">
+                                  <p className="text-slate-400 uppercase text-[9px]">Origem:</p>
+                                  <p>{m.local_origem}</p>
+                                  <p className="text-slate-400 uppercase text-[9px] mt-1">Destino:</p>
+                                  <p>{m.local_destino}</p>
+                                </div>
+                              )}
+                              {m.tipo === 'CONTAGEM' && (
+                                <div className="flex flex-col gap-1">
+                                  <p>Quantidade: <span className="text-indigo-600 font-black">{m.quantidade}</span></p>
+                                  {m.quantidade_anterior !== undefined && (
+                                    <p className={`text-[10px] font-bold ${
+                                      (m.quantidade || 0) > (m.quantidade_anterior || 0) ? 'text-emerald-600' : 'text-rose-600'
+                                    }`}>
+                                      {(m.quantidade || 0) > (m.quantidade_anterior || 0) ? 'Aumento' : 'Redução'} de {Math.abs((m.quantidade || 0) - (m.quantidade_anterior || 0))} unidades
+                                      <span className="ml-1 text-slate-400">({m.quantidade_anterior} → {m.quantidade})</span>
+                                    </p>
+                                  )}
+                                </div>
+                              )}
+                              {m.tipo === 'ENTRADA' && (
+                                <p>Destino: {m.local_destino}</p>
+                              )}
+                            </div>
+                            {m.detalhes && (
+                              <p className="text-[10px] text-slate-500 italic border-t border-slate-200 pt-2">
+                                {m.detalhes}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })
+                  ) : (
+                    <div className="py-10 text-center text-slate-400 font-bold uppercase text-xs">
+                      Nenhuma movimentação registrada
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {showUserModal && (
+            <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[300] flex items-center justify-center p-4">
+              <div className="bg-white w-full max-w-md rounded-[2rem] shadow-2xl overflow-hidden animate-in fade-in zoom-in duration-200">
+                <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50">
+                  <h3 className="text-xl font-black uppercase italic tracking-tighter text-slate-900">{editUser ? 'Editar Usuário' : 'Novo Usuário'}</h3>
+                  <button onClick={() => { setShowUserModal(false); setEditUser(null); }} className="text-slate-400 hover:text-slate-600">
+                    <Icons.X size={24} strokeWidth={2.5} />
+                  </button>
+                </div>
+                <div className="p-6">
+                  <form onSubmit={(e) => {
+                    e.preventDefault();
+                    const fd = new FormData(e.currentTarget);
+                    const u: User = {
+                      id: editUser?.id || `u_${Date.now()}`,
+                      nome: String(fd.get('n')),
+                      email: String(fd.get('email')).toLowerCase(),
+                      password: String(fd.get('pw')),
+                      role: fd.get('role') as 'admin' | 'operador'
+                    };
+                    setUsers(prev => {
+                       const ex = prev.find(x => x.id === u.id);
+                       return ex ? prev.map(x => x.id === u.id ? u : x) : [u, ...prev];
+                    });
+                    setQueue(prev => [...prev, { type: 'UPDATE_USER', id: u.id, payload: u, timestamp: Date.now() }]);
+                    setEditUser(null); setShowUserModal(false);
+                    showToast(editUser ? 'Usuário atualizado' : 'Usuário cadastrado');
+                  }} className="space-y-4">
+                     <div className="space-y-1">
+                       <label className="font-bold text-[10px] uppercase ml-1">Nome Completo</label>
+                       <input name="n" defaultValue={editUser?.nome} placeholder="Ex: João Silva" required className="w-full rounded-xl" />
+                     </div>
+                     <div className="space-y-1">
+                       <label className="font-bold text-[10px] uppercase ml-1">E-mail (Login)</label>
+                       <input name="email" type="email" defaultValue={editUser?.email} placeholder="Ex: joao@empresa.com" required className="w-full rounded-xl" />
+                     </div>
+                     <div className="space-y-1">
+                       <label className="font-bold text-[10px] uppercase ml-1">Senha</label>
+                       <input name="pw" type="password" defaultValue={editUser?.password} placeholder="••••••" required className="w-full rounded-xl" />
+                     </div>
+                     <div className="space-y-1">
+                       <label className="font-bold text-[10px] uppercase ml-1">Cargo/Permissão</label>
+                       <select name="role" defaultValue={editUser?.role || 'operador'} className="w-full rounded-xl">
+                         <option value="operador">OPERADOR (APENAS ESTOQUE)</option>
+                         <option value="admin">ADMINISTRADOR (ACESSO TOTAL)</option>
+                       </select>
+                     </div>
+                     <div className="flex gap-3 pt-2">
+                        <button type="button" onClick={() => { setShowUserModal(false); setEditUser(null); }} className="flex-1 py-4 font-black uppercase text-[10px] bg-white border-2 border-slate-200 rounded-xl">CANCELAR</button>
+                        <button type="submit" className="flex-[2] bg-indigo-600 text-white py-4 font-black uppercase text-[10px] rounded-xl shadow-lg">SALVAR USUÁRIO</button>
+                     </div>
+                  </form>
+                </div>
+              </div>
+            </div>
+          )}
+          {showStreetModal && (
+            <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[300] flex items-center justify-center p-4">
+              <div className="bg-white w-full max-w-lg rounded-[2rem] shadow-2xl overflow-hidden animate-in fade-in zoom-in duration-200">
+                <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50">
+                  <h3 className="text-xl font-black uppercase italic tracking-tighter text-slate-900">{editStreet ? 'Editar Rua' : 'Nova Rua'}</h3>
+                  <button onClick={() => { setShowStreetModal(false); setEditStreet(null); }} className="text-slate-400 hover:text-slate-600">
+                    <Icons.X size={24} strokeWidth={2.5} />
+                  </button>
+                </div>
+                <div className="p-6">
+                  <form onSubmit={(e) => {
+                    e.preventDefault();
+                    const fd = new FormData(e.currentTarget);
+                    const s: Street = {
+                      id: editStreet?.id || `r_${Date.now()}`,
+                      nome: String(fd.get('n')).toUpperCase(),
+                      descricao: String(fd.get('desc')),
+                      max_numeros: Math.max(1, Number(fd.get('mn')) || 20),
+                      max_niveis: Math.max(1, Number(fd.get('mnv')) || 5)
+                    };
+                    setStreets(prev => {
+                       const ex = prev.find(x => x.id === s.id);
+                       return ex ? prev.map(x => x.id === s.id ? s : x) : [s, ...prev];
+                    });
+                    setQueue(prev => [...prev, { type: 'UPDATE_STREET', id: s.id, payload: s, timestamp: Date.now() }]);
+                    setEditStreet(null); setShowStreetModal(false);
+                    showToast(editStreet ? 'Rua atualizada' : 'Rua cadastrada');
+                  }} className="space-y-4">
+                     <div className="space-y-1">
+                       <label className="font-bold text-[10px] uppercase ml-1">Letra/Identificação (Ex: A)</label>
+                       <input name="n" defaultValue={editStreet?.nome} placeholder="Ex: A" required className="w-full rounded-xl" />
+                     </div>
+                     <div className="space-y-1">
+                       <label className="font-bold text-[10px] uppercase ml-1">Descrição/Setor</label>
+                       <input name="desc" defaultValue={editStreet?.descricao} placeholder="Ex: Setor de Hidráulica" className="w-full rounded-xl" />
+                     </div>
+                     <div className="grid grid-cols-2 gap-3">
+                        <div className="space-y-1">
+                          <label className="font-bold text-[10px] uppercase ml-1">Qtd Posições (P)</label>
+                          <input name="mn" type="number" min="1" defaultValue={editStreet?.max_numeros || 20} className="w-full rounded-xl" />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="font-bold text-[10px] uppercase ml-1">Qtd Níveis (N)</label>
+                          <input name="mnv" type="number" min="1" defaultValue={editStreet?.max_niveis || 5} className="w-full rounded-xl" />
+                        </div>
+                     </div>
+                     <div className="flex gap-3 pt-2">
+                        <button type="button" onClick={() => { setShowStreetModal(false); setEditStreet(null); }} className="flex-1 py-4 font-black uppercase text-[10px] bg-white border-2 border-slate-200 rounded-xl">CANCELAR</button>
+                        <button type="submit" className="flex-[2] bg-indigo-600 text-white py-4 font-black uppercase text-[10px] rounded-xl shadow-lg">SALVAR RUA</button>
+                     </div>
+                  </form>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {view === 'warehouse_map' && (
+            <>
+              <DndContext 
+                sensors={sensors} 
+                onDragStart={handleDragStart}
+                onDragEnd={handleDragEnd}
+              >
+              <div className="space-y-8">
+                <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                    <h2 className="text-2xl font-black uppercase tracking-tighter italic">Mapa do Estoque</h2>
+                    <div className="flex gap-4">
+                      <div className="flex items-center gap-2 text-[10px] font-bold uppercase">
+                          <div className="w-3 h-3 bg-white border border-slate-200 rounded"></div> Vazio
+                      </div>
+                      <div className="flex items-center gap-2 text-[10px] font-bold uppercase">
+                          <div className="w-3 h-3 bg-indigo-100 border border-indigo-200 rounded"></div> Ocupado
+                      </div>
+                      <div className="flex items-center gap-2 text-[10px] font-bold uppercase">
+                          <div className="w-3 h-3 bg-indigo-600 rounded"></div> Cheio (+5)
+                      </div>
+                    </div>
+                </div>
+
+                <div className="space-y-12">
+                    {sortedStreets.map(s => {
+                      const streetProds = prods.filter(p => String(p.id_rua) === String(s.id));
+                      const maxPos = s.max_numeros || 20;
+                      
+                      return (
+                        <div key={s.id} className="bg-white p-6 rounded-[2rem] shadow-sm border border-slate-100">
+                          <div className="flex items-center gap-4 mb-6">
+                              <div className="bg-slate-900 text-white min-w-[3rem] px-3 h-12 overflow-hidden rounded-2xl flex items-center justify-center font-black text-xl shrink-0">
+                                {s.nome}
+                              </div>
+                              <div className="min-w-0">
+                                <h3 className="font-black uppercase tracking-tight truncate">Rua {s.nome}</h3>
+                                <p className="text-[10px] text-slate-500 font-bold uppercase truncate">{streetProds.length} itens nesta rua</p>
+                              </div>
+                          </div>
+
+                          <div className="grid grid-cols-[repeat(auto-fill,minmax(50px,1fr))] gap-2">
+                              {Array.from({ length: maxPos }).map((_, i) => {
+                                const posNum = i + 1;
+                                const posProds = streetProds.filter(p => Number(p.numero) === posNum);
+                                const count = posProds.length;
+                                const posId = `${s.id}|${posNum}`;
+                                
+                                return (
+                                  <PalletPosition 
+                                    key={posId}
+                                    id={posId}
+                                    posNum={posNum}
+                                    count={count}
+                                    onClick={() => {
+                                      setMapSidebarPosition({ streetId: s.id, streetName: s.nome, numero: posNum });
+                                    }}
+                                  />
+                                );
+                              })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+              <DragOverlay>
+                {activeDragId ? (
+                  <div className="w-12 h-12 bg-indigo-600 rounded-xl flex flex-col items-center justify-center text-white shadow-2xl scale-110 opacity-80 border-2 border-white">
+                    <span className="text-[8px] font-black opacity-50">P</span>
+                    <span className="text-xs font-black leading-none">{activeDragId.split('|')[1]}</span>
+                  </div>
+                ) : null}
+              </DragOverlay>
+              </DndContext>
+
+              {mapSidebarPosition && (
+                <>
+                  <div 
+                    onClick={() => setMapSidebarPosition(null)}
+                    className="fixed inset-0 bg-slate-900/50 z-40 transition-opacity"
+                  />
+                  <div className="fixed top-0 right-0 h-full w-full max-w-sm bg-white shadow-2xl border-l border-slate-200 z-50 overflow-y-auto transform transition-transform duration-300">
+                    <div className="p-6">
+                      <div className="flex justify-between items-center mb-8">
+                        <div>
+                          <h3 className="text-xl font-black uppercase tracking-tight leading-none mb-1">Detalhes da Posição</h3>
+                          <p className="text-slate-500 font-medium text-xs uppercase tracking-widest">Rua {mapSidebarPosition.streetName} • Coluna {mapSidebarPosition.numero}</p>
+                        </div>
+                        <button onClick={() => setMapSidebarPosition(null)} className="p-2 bg-slate-100 rounded-xl hover:bg-slate-200 transition-colors">
+                           <Icons.X size={18} className="text-slate-600" />
+                        </button>
+                      </div>
+                      <div className="space-y-3">
+                        {(() => {
+                           const posProds = prods.filter(p => p.id_rua === mapSidebarPosition.streetId && Number(p.numero) === mapSidebarPosition.numero);
+                           if (posProds.length === 0) {
+                             return (
+                                <div className="text-center py-16 px-4 border-2 border-dashed border-slate-200 rounded-[2rem] bg-slate-50">
+                                  <Icons.Package className="mx-auto text-slate-300 mb-6" size={56} strokeWidth={1.5} />
+                                  <h4 className="font-black text-slate-700 text-lg uppercase tracking-tight">Posição Vazia</h4>
+                                  <p className="text-sm text-slate-500 mt-2 font-medium">Nenhum produto está armazenado neste local.</p>
+                                </div>
+                             )
+                           }
+                           return posProds.map(prod => (
+                              <div 
+                                key={prod.id} 
+                                className="bg-white border-2 border-slate-100 p-4 rounded-2xl flex items-center gap-4 hover:border-indigo-200 hover:shadow-md transition-all cursor-pointer group" 
+                                onClick={() => { setMapSidebarPosition(null); goToProduct(prod.sku_principal); }}
+                              >
+                                {prod.image_url ? (
+                                  <img src={prod.image_url} alt={prod.nome} className="w-14 h-14 object-cover rounded-xl shadow-sm" />
+                                ) : (
+                                  <div className="w-14 h-14 bg-indigo-50 text-indigo-500 rounded-xl flex items-center justify-center shrink-0">
+                                    <Icons.Package size={24} />
+                                  </div>
+                                )}
+                                <div className="flex-1 min-w-0">
+                                  <p className="font-black text-slate-800 text-sm whitespace-nowrap truncate overflow-hidden group-hover:text-indigo-600 transition-colors">{prod.nome}</p>
+                                  <p className="text-slate-500 font-bold text-[10px] uppercase tracking-wider mt-1">SKU: {prod.sku_principal}</p>
+                                </div>
+                                <div className="text-slate-300 group-hover:text-indigo-500 transition-colors">
+                                  <Icons.ChevronRight size={20} />
+                                </div>
+                              </div>
+                           ))
+                        })()}
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+            </>
+          )}
+
+          {view === 'view_streets' && (
+            <div className="space-y-6">
+               <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                  <h2 className="text-2xl font-black uppercase tracking-tighter italic">Gestão de Ruas</h2>
+                  <button onClick={() => { setEditStreet(null); setShowStreetModal(true); }} className="btn-action bg-indigo-600 text-white border-none px-6 w-full md:w-auto py-4">
+                    <Icons.Plus size={18} strokeWidth={2.5} /> ADICIONAR RUA
+                  </button>
+               </div>
+               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 md:gap-6 items-start">
+                  {sortedStreets.map(s => {
+                    const streetProds = prods.filter(p => String(p.id_rua) === String(s.id));
+                    const isExpanded = expandedStreet === s.id;
+                    return (
+                      <div key={s.id} className="card-neo p-6 flex flex-col gap-4">
+                         <div className="flex justify-between items-start">
+                            <div className="w-10 h-10 bg-indigo-50 rounded-xl flex items-center justify-center border border-indigo-100">
+                              <Icons.Map color="#4f46e5" size={20} strokeWidth={2.5} />
+                            </div>
+                            <div className="flex gap-2">
+                               <button onClick={() => { setEditStreet(s); setShowStreetModal(true); }} className="btn-action btn-edit !text-black !px-2">
+                                 <Icons.Pencil color="black" size={16} strokeWidth={2.5} /> <span className="text-black font-black">EDITAR</span>
+                               </button>
+                                <button onClick={() => { 
+                                  const streetProds = prods.filter(p => String(p.id_rua) === String(s.id));
+                                  if (streetProds.length > 0) {
+                                    showToast(`Não é possível excluir a rua ${s.nome} pois ela contém ${streetProds.length} produtos. Mova-os primeiro.`);
+                                    return;
+                                  }
+                                  confirmAction(`Deseja excluir a RUA ${s.nome}?`, () => {
+                                    setStreets(prev => prev.filter(x => String(x.id) !== String(s.id))); 
+                                    setQueue(prev => [...prev, { type: 'DELETE_STREET', id: s.id, timestamp: Date.now() }]);
+                                    showToast('Rua removida localmente');
+                                  });
+                                }} className="btn-action btn-delete !text-black !px-2">
+                                 <Icons.Trash2 color="black" size={16} strokeWidth={2.5} /> <span className="text-black font-black">EXCLUIR</span>
+                               </button>
+                            </div>
+                         </div>
+                         <div>
+                            <p className="text-4xl font-black uppercase">RUA {s.nome}</p>
+                            {s.descricao && <p className="text-sm text-slate-500 font-medium italic mt-1 leading-tight">{s.descricao}</p>}
+                            <div className="flex justify-between items-center mt-2">
+                              <p className="text-xs font-bold text-indigo-600 uppercase tracking-widest">{streetProds.length} SKUs Alocados</p>
+                              {streetProds.length > 0 && (
+                                <button 
+                                  onClick={() => setExpandedStreet(isExpanded ? null : s.id)}
+                                  className="text-[10px] font-black uppercase text-indigo-500 hover:text-indigo-700 transition-colors flex items-center gap-1"
+                                >
+                                  {isExpanded ? 'OCULTAR ITENS' : 'VER ITENS'}
+                                  {isExpanded ? <Icons.ChevronUp size={14} /> : <Icons.ChevronDown size={14} />}
+                                </button>
+                              )}
+                            </div>
+                         </div>
+                         
+                         {isExpanded && streetProds.length > 0 && (
+                           <div className="mt-2 border-t border-slate-100 pt-4 flex flex-col gap-2 max-h-60 overflow-y-auto pr-2 custom-scrollbar">
+                             {streetProds.map(p => (
+                               <div key={p.id} className="flex justify-between items-center p-2 bg-slate-50 rounded-lg border border-slate-100">
+                                 <div className="flex flex-col">
+                                   <span className="text-xs font-black text-slate-800">{p.sku_principal}</span>
+                                   <span className="text-[10px] font-bold text-slate-500 truncate max-w-[150px]">{p.nome}</span>
+                                 </div>
+                                 <div className="flex flex-col items-end">
+                                   <span className="text-[10px] font-black text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-md">
+                                     P{p.numero} / N{p.nivel}{p.lado ? ` (${p.lado})` : ''}
+                                   </span>
+                                   <span className="text-[9px] font-bold text-slate-400 mt-1">QTD: {p.ultima_contagem}</span>
+                                 </div>
+                               </div>
+                             ))}
+                           </div>
+                         )}
+                      </div>
+                    );
+                  })}
+                  {streets.length === 0 && <div className="col-span-full py-10 text-center text-slate-400 font-bold uppercase text-xs italic">Nenhuma rua cadastrada</div>}
+               </div>
+            </div>
+          )}
+
+          {view === 'report' && (
+            <div className="space-y-6 print:space-y-0 print:block">
+               <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 print:hidden">
+                  <h2 className="text-2xl font-black uppercase tracking-tighter italic">Relatório de Estoque</h2>
+                  <button onClick={() => window.print()} className="btn-action bg-indigo-600 text-white border-none px-6 w-full md:w-auto py-4">
+                    <Icons.Printer size={18} strokeWidth={2.5} /> IMPRIMIR RELATÓRIO
+                  </button>
+               </div>
+               
+               <div className="card-neo p-4 md:p-6 flex flex-col gap-4 print:shadow-none print:border-none print:p-0">
+                  <div className="print:hidden space-y-3">
+                    <div className="relative">
+                      <Icons.Search className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" size={20} strokeWidth={2.5} />
+                      <input 
+                        type="text" 
+                        placeholder="Buscar por nome ou SKU..." 
+                        value={search}
+                        onChange={e => setSearch(e.target.value)}
+                        className="w-full pl-12 pr-4 py-4 bg-slate-50 border-2 border-slate-200 rounded-xl font-bold text-slate-800 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/20 transition-all outline-none"
+                      />
+                    </div>
+                    <label className="flex items-center gap-2 cursor-pointer w-max">
+                      <div className="relative flex items-center">
+                        <input 
+                          type="checkbox" 
+                          checked={filterWithCountOnly}
+                          onChange={e => setFilterWithCountOnly(e.target.checked)}
+                          className="peer sr-only"
+                        />
+                        <div className="w-5 h-5 border-2 border-slate-300 rounded peer-checked:bg-indigo-600 peer-checked:border-indigo-600 transition-colors"></div>
+                        <Icons.Check size={14} className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 text-white opacity-0 peer-checked:opacity-100 transition-opacity" strokeWidth={3} />
+                      </div>
+                      <span className="text-sm font-bold text-slate-600 select-none uppercase tracking-widest text-[10px]">Apenas com Contagem {'>'} 0</span>
+                    </label>
+                  </div>
+                  
+                  <div className="hidden print:block mb-6">
+                    <h1 className="text-3xl font-black uppercase italic mb-2">RBV Mapa Estoque</h1>
+                    <h2 className="text-xl font-bold text-slate-600 uppercase">Relatório de Inventário</h2>
+                    <p className="text-sm font-bold text-slate-400 mt-1">Data: {new Date().toLocaleDateString()}</p>
+                  </div>
+
+                  <div className="overflow-x-auto print:overflow-visible">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b-2 border-slate-200">
+                          <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500">SKU</th>
+                          <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500">Nome</th>
+                          <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500 text-center">Última Contagem</th>
+                          <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500 text-center text-indigo-500">Estoque Bling</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {reportFilteredProds.map(p => (
+                          <tr key={p.id} className="border-b border-slate-100 last:border-0 hover:bg-slate-50 transition-colors print:border-b print:border-slate-300 print:break-inside-avoid">
+                            <td className="py-3 px-4 font-black text-sm text-slate-800">{p.sku_principal}</td>
+                            <td className="py-3 px-4">
+                              <span className="font-bold text-sm text-slate-700">{p.nome}</span>
+                              {(p.id_rua || p.extras) && (
+                                <div className="flex flex-col mt-1 gap-1">
+                                  {p.extras && <span className="text-[10px] font-bold text-slate-400">{p.extras}</span>}
+                                  {p.id_rua && (
+                                    <span className="text-[10px] inline-flex items-center gap-1 font-bold text-indigo-600 w-fit">
+                                      <Icons.MapPin size={10} strokeWidth={3} />
+                                      RUA {streets.find(s => s.id === p.id_rua)?.nome || '?'} - P{p.numero}/N{p.nivel}{p.lado ? ` (${p.lado})` : ''}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 font-black text-lg text-slate-900 text-center">{p.ultima_contagem}</td>
+                            <td className="py-3 px-4 font-black text-lg text-indigo-600 text-center">{p.estoque_bling !== undefined ? p.estoque_bling : '-'}</td>
+                          </tr>
+                        ))}
+                        {reportFilteredProds.length === 0 && (
+                          <tr>
+                            <td colSpan={3} className="py-8 text-center text-slate-400 font-bold uppercase text-xs italic">Nenhum produto encontrado</td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+               </div>
+            </div>
+          )}
+
+          {view === 'bling' && currentUser?.role === 'admin' && (
+            <div className="space-y-6">
+              <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                <h2 className="text-2xl font-black uppercase tracking-tighter italic">Integração Bling</h2>
+              </div>
+              
+              <div className="card-neo p-6 space-y-6 max-w-2xl">
+                <div>
+                  <h3 className="font-bold text-lg text-slate-800">Configurar Acesso</h3>
+                  <p className="text-sm text-slate-500 mt-1">Insira suas credenciais do aplicativo Bling (API v3) para sincronizar seus produtos e estoque.</p>
+                  <p className="text-xs text-indigo-600 mt-2 font-bold flex items-center gap-2">
+                    <Icons.Info size={14} /> URL de Redirecionamento Callback (Bling): {window.location.origin}/
+                  </p>
+                </div>
+                
+                <div className="space-y-4">
+                  <div className="space-y-2">
+                    <label className="text-[10px] font-black tracking-widest text-slate-400 uppercase">Client ID</label>
+                    <input 
+                      value={blingClientId} 
+                      onChange={e => setBlingClientId(e.target.value)}
+                      className="w-full bg-slate-50 border-2 border-slate-100 rounded-xl px-4 py-3 font-bold focus:border-indigo-500 outline-none" 
+                      placeholder="Client ID gerado no Bling"
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <label className="text-[10px] font-black tracking-widest text-slate-400 uppercase">Client Secret</label>
+                    <input 
+                      value={blingClientSecret} 
+                      onChange={e => setBlingClientSecret(e.target.value)}
+                      className="w-full bg-slate-50 border-2 border-slate-100 rounded-xl px-4 py-3 font-bold focus:border-indigo-500 outline-none" 
+                      placeholder="Client Secret gerado no Bling"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-col md:flex-row gap-4 pt-4">
+                  <button 
+                    className="btn-action bg-indigo-600 text-white w-full py-4 border-none flex-1 justify-center whitespace-nowrap"
+                    onClick={handleAuthorizeBling}
+                  >
+                    <Icons.Link size={18} /> AUTORIZAR COM BLING
+                  </button>
+                  <button 
+                    className="btn-action bg-slate-900 text-white w-full py-4 border-none flex-1 justify-center whitespace-nowrap flex-col gap-1"
+                    onClick={handleSyncBling}
+                    disabled={syncingBling}
+                  >
+                    <div className="flex items-center gap-2">
+                       {syncingBling ? <Icons.Loader className="animate-spin" size={18} /> : <Icons.RefreshCw size={18} />} 
+                       SINCRONIZAR ESTOQUE
+                    </div>
+                    {syncingBling && syncProgress && <span className="text-[10px] text-slate-400 font-bold tracking-widest uppercase">{syncProgress}</span>}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {confirmDialog.isOpen && (
+            <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-[400] flex items-center justify-center p-4">
+              <div className="bg-white rounded-3xl w-full max-w-sm overflow-hidden shadow-2xl border border-slate-100 animate-in fade-in zoom-in duration-200">
+                <div className="p-6 text-center space-y-4">
+                  <div className="w-16 h-16 bg-rose-100 rounded-full flex items-center justify-center mx-auto mb-2">
+                    <Icons.AlertTriangle size={32} className="text-rose-600" />
+                  </div>
+                  <h3 className="text-xl font-black text-slate-800 uppercase tracking-tight">Confirmação</h3>
+                  <p className="text-sm font-bold text-slate-500">{confirmDialog.message}</p>
+                </div>
+                <div className="flex border-t border-slate-100">
+                  <button 
+                    onClick={() => setConfirmDialog({ isOpen: false, message: '', onConfirm: () => {} })}
+                    className="flex-1 py-4 text-sm font-black text-slate-500 hover:bg-slate-50 transition-colors uppercase tracking-wider"
+                  >
+                    Cancelar
+                  </button>
+                  <div className="w-px bg-slate-100"></div>
+                  <button 
+                    onClick={() => {
+                      confirmDialog.onConfirm();
+                      setConfirmDialog({ isOpen: false, message: '', onConfirm: () => {} });
+                    }}
+                    className="flex-1 py-4 text-sm font-black text-rose-600 hover:bg-rose-50 transition-colors uppercase tracking-wider"
+                  >
+                    Confirmar
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+        </div>
+      </main>
+    </div>
+  );
+};
+
+export default App;

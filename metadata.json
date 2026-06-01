@@ -1,0 +1,5 @@
+{
+  "name": "Remix: RBV MAPA ESTOQUE - Atual",
+  "description": "Um sistema simples e eficiente para gerenciar localizações de produtos em estoque por Rua, Número e Nível, permitindo múltiplos SKUs e consultas rápidas.",
+  "requestFramePermissions": []
+}

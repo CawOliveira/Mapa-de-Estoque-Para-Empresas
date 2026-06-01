@@ -1,0 +1,214 @@
+import { supabase } from '../lib/supabase';
+
+export interface BlingConfig {
+  id: number;
+  client_id: string;
+  client_secret: string;
+  access_token: string;
+  refresh_token: string;
+  expires_at: number;
+}
+
+const BLING_API_BASE = '/bling-api/v3';
+const BLING_OAUTH_BASE = '/bling-oauth/Api/v3';
+
+if (typeof window !== 'undefined') {
+  // Hack to use current host in vercel without relying on relative path if we want
+  // But relative path is fine since vercel.json proxies it to the exact same origin
+}
+
+const getBasicAuth = (clientId: string, clientSecret: string) => {
+  return btoa(`${clientId}:${clientSecret}`); 
+};
+
+export const getBlingConfig = async (): Promise<Partial<BlingConfig> | null> => {
+    const { data } = await supabase.from('configuracoes_bling').select('*').eq('id', 1).single();
+    return data;
+}
+
+export const saveBlingConfig = async (config: Partial<BlingConfig>) => {
+    await supabase.from('configuracoes_bling').upsert({ id: 1, ...config });
+}
+
+export const exchangeCode = async (code: string) => {
+    const config = await getBlingConfig();
+    if (!config || !config.client_id || !config.client_secret) {
+      throw new Error("Credenciais do Bling não configuradas.");
+    }
+
+    const res = await fetch(`${BLING_OAUTH_BASE}/oauth/token`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Authorization': `Basic ${getBasicAuth(config.client_id, config.client_secret)}`,
+            'Accept': '1.0'
+        },
+        body: new URLSearchParams({
+            grant_type: 'authorization_code',
+            code
+        })
+    });
+    
+    if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`Erro na API Bling (${res.status}): ${text.slice(0, 100)}`);
+    }
+
+    const data = await res.json();
+    if (data.error) throw new Error(data.error.description || data.error);
+
+    await saveBlingConfig({
+        access_token: data.access_token,
+        refresh_token: data.refresh_token,
+        expires_at: Date.now() + (data.expires_in * 1000)
+    });
+}
+
+export const refreshTokenIfNeeded = async () => {
+    let config = await getBlingConfig();
+    if (!config || !config.refresh_token) return null;
+
+    if (!config.access_token || Date.now() > (config.expires_at || 0) - 60000) { 
+        if(!config.client_id || !config.client_secret) throw new Error("Client ID ou Secret ausentes");
+
+        const res = await fetch(`${BLING_OAUTH_BASE}/oauth/token`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Authorization': `Basic ${getBasicAuth(config.client_id, config.client_secret)}`,
+                'Accept': '1.0'
+            },
+            body: new URLSearchParams({
+                grant_type: 'refresh_token',
+                refresh_token: config.refresh_token
+            })
+        });
+        
+        if (!res.ok) {
+            const text = await res.text();
+            throw new Error(`Erro atualizar token (${res.status}): ${text.slice(0, 100)}`);
+        }
+
+        const data = await res.json();
+        if (data.error) throw new Error("A autorização do Bling expirou ou é inválida. Autorize novamente.");
+
+        config = {
+            ...config,
+            access_token: data.access_token,
+            refresh_token: data.refresh_token,
+            expires_at: Date.now() + (data.expires_in * 1000)
+        };
+        await saveBlingConfig(config);
+    }
+    return config.access_token;
+}
+
+export const fetchBlingProducts = async (onProgress?: (page: number, total: number) => void) => {
+    const token = await refreshTokenIfNeeded();
+    if (!token) throw new Error("Não autorizado. Conecte com o Bling na aba Integrações.");
+
+    let allProducts: any[] = [];
+    let page = 1;
+    let hasMore = true;
+    const delay = (ms: number) => new Promise(res => setTimeout(res, ms));
+
+    while (hasMore) {
+        if (page > 1) {
+            await delay(350); // Previne 429 Too Many Requests (Limite 3/sec Bling)
+        }
+        
+        const res = await fetch(`${BLING_API_BASE}/produtos?pagina=${page}&limite=100`, {
+            headers: {
+                'Authorization': `Bearer ${token}`
+            }
+        });
+        
+        if (res.status === 429) {
+            console.warn("Bling Rate Limit hit. Waiting 2 seconds...");
+            await delay(2000);
+            continue; // Tenta a mesma página novamente
+        }
+
+        if (!res.ok) {
+            const text = await res.text();
+            throw new Error(`Erro ao buscar produtos (${res.status}): ${text.slice(0, 100)}`);
+        }
+        const json = await res.json();
+        if (json.error && json.error.type !== "WARNING") {
+             if (json.error.type === 'VALIDATION_ERROR' || json.error.description) {
+                 console.error(json.error);
+                 throw new Error(json.error.description || "Erro do Bling");
+             }
+        }
+        
+        const data = json.data || [];
+        allProducts = [...allProducts, ...data];
+        
+        if (onProgress) {
+             onProgress(page, allProducts.length);
+        }
+        
+        if (data.length < 100) {
+            hasMore = false;
+        } else {
+            page++;
+        }
+    }
+    return allProducts;
+}
+
+export const fetchBlingDeposits = async () => {
+    const token = await refreshTokenIfNeeded();
+    if (!token) throw new Error("Não autorizado. Conecte com o Bling na aba Integrações.");
+
+    const res = await fetch(`${BLING_API_BASE}/depositos?pagina=1&limite=100`, {
+        headers: {
+            'Authorization': `Bearer ${token}`
+        }
+    });
+
+    if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`Erro ao buscar depósitos (${res.status}): ${text.slice(0, 100)}`);
+    }
+
+    const json = await res.json();
+    if (json.error) throw new Error(json.error.description || "Erro ao buscar depósitos");
+
+    return json.data || [];
+}
+
+export const postBlingStock = async (produtoId: number, depositoId: number, quantidade: number, observacoes?: string) => {
+    const token = await refreshTokenIfNeeded();
+    if (!token) throw new Error("Não autorizado. Conecte com o Bling na aba Integrações.");
+
+    const payload: any = {
+        produto: { id: produtoId },
+        deposito: { id: depositoId },
+        operacao: "B",
+        quantidade: quantidade
+    };
+
+    if (observacoes) {
+        payload.observacoes = observacoes;
+    }
+
+    const res = await fetch(`${BLING_API_BASE}/estoques`, {
+        method: 'POST',
+        headers: {
+            'Authorization': `Bearer ${token}`,
+            'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(payload)
+    });
+
+    if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`Erro ao atualizar estoque (${res.status}): ${text.slice(0, 100)}`);
+    }
+
+    const json = await res.json();
+    if (json.error) throw new Error(json.error.description || "Erro ao atualizar estoque");
+
+    return json.data;
+}
