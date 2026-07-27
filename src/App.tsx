@@ -155,21 +155,36 @@ const App: React.FC = () => {
       setSyncingItemId(p.id);
       try {
           const { fetchBlingDeposits, postBlingStock } = await import('./services/bling');
-          let matrizId = 0;
+          let targetDepositoId = 0;
           
           const depositos = await fetchBlingDeposits();
-          const matriz = depositos.find((d: any) => String(d.descricao).toLowerCase().includes('matriz'));
-          if (matriz) {
-              matrizId = matriz.id;
+          const normalizeStr = (str: string) => 
+              str.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[\s_]+/g, " ");
+
+          const targetName = normalizeStr("Devolução_Retiradas_Full");
+
+          let deposito = depositos.find((d: any) => normalizeStr(String(d.descricao || '')) === targetName);
+          if (!deposito) {
+              deposito = depositos.find((d: any) => {
+                  const desc = normalizeStr(String(d.descricao || ''));
+                  return desc.includes("devolucao") || (desc.includes("retiradas") && desc.includes("full"));
+              });
+          }
+          if (!deposito) {
+              deposito = depositos.find((d: any) => normalizeStr(String(d.descricao || '')).includes("matriz"));
+          }
+
+          if (deposito) {
+              targetDepositoId = deposito.id;
           } else if (depositos.length > 0) {
-              matrizId = depositos[0].id; // Fallback
+              targetDepositoId = depositos[0].id;
           } else {
               throw new Error("Nenhum depósito retornado pelo Bling.");
           }
           
           const obs = `substituido via app mapa estoque quantidade anterior ao balanço ${p.estoque_bling || 0} quantidade do balanço ${newCount}`;
           
-          await postBlingStock(Number(p.id_bling), matrizId, newCount, obs);
+          await postBlingStock(Number(p.id_bling), targetDepositoId, newCount, obs);
           
           // Update the `estoque_bling` AND `ultima_contagem` of all instances of this product!
           const payload = { estoque_bling: newCount, ultima_contagem: newCount };
