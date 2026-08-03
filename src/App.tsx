@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import * as Icons from 'lucide-react';
 import { PickingModal } from './components/PickingModal';
 import { 
@@ -101,6 +101,9 @@ const App: React.FC = () => {
   const [aiLoading, setAiLoading] = useState(false);
   const [aiSearchLoading, setAiSearchLoading] = useState(false);
   const [filterWithCountOnly, setFilterWithCountOnly] = useState(false);
+  const [reportInactivityFilter, setReportInactivityFilter] = useState('all');
+  const [reportMonthFilter, setReportMonthFilter] = useState('');
+  const [reportSort, setReportSort] = useState('name_asc');
   
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState('all');
@@ -161,9 +164,15 @@ const App: React.FC = () => {
           const normalizeStr = (str: string) => 
               str.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[\s_]+/g, " ");
 
-          const targetName = normalizeStr("Devolução_Retiradas_Full");
+          const targetName = normalizeStr("RBV Marcilio Oliveira");
 
           let deposito = depositos.find((d: any) => normalizeStr(String(d.descricao || '')) === targetName);
+          if (!deposito) {
+              deposito = depositos.find((d: any) => {
+                  const desc = normalizeStr(String(d.descricao || ''));
+                  return desc.includes("marcilio") || (desc.includes("rbv") && desc.includes("oliveira"));
+              });
+          }
           if (!deposito) {
               deposito = depositos.find((d: any) => {
                   const desc = normalizeStr(String(d.descricao || ''));
@@ -186,8 +195,8 @@ const App: React.FC = () => {
           
           await postBlingStock(Number(p.id_bling), targetDepositoId, newCount, obs);
           
-          // Update the `estoque_bling` AND `ultima_contagem` of all instances of this product!
-          const payload = { estoque_bling: newCount, ultima_contagem: newCount };
+          // Update the `estoque_bling`, `ultima_contagem` and `data_ultima_contagem` of all instances of this product!
+          const payload = { estoque_bling: newCount, ultima_contagem: newCount, data_ultima_contagem: Date.now() };
           
           for (const instance of allInstances) {
              await supabase.from('produtos').update(payload).eq('id', instance.id);
@@ -952,20 +961,123 @@ const App: React.FC = () => {
     });
   };
 
+  const getProductCountTimestamp = useCallback((p: Product, movs: Movement[]): number | null => {
+    if (p.data_ultima_contagem) {
+      const t = typeof p.data_ultima_contagem === 'number' 
+        ? p.data_ultima_contagem 
+        : new Date(p.data_ultima_contagem).getTime();
+      if (!isNaN(t) && t > 0) return t;
+    }
+    const pMovs = movs.filter(m => 
+      m.tipo === 'CONTAGEM' && 
+      (m.id_produto === p.id || (m.sku_produto && m.sku_produto === p.sku_principal))
+    );
+    if (pMovs.length > 0) {
+      const maxTime = Math.max(...pMovs.map(m => m.data_hora));
+      if (maxTime > 0) return maxTime;
+    }
+    if (p.ultima_contagem !== undefined && p.ultima_contagem > 0) {
+      const anyMovs = movs.filter(m => 
+        m.id_produto === p.id || (m.sku_produto && m.sku_produto === p.sku_principal)
+      );
+      if (anyMovs.length > 0) {
+        return Math.max(...anyMovs.map(m => m.data_hora));
+      }
+    }
+    return null;
+  }, []);
+
+  const formatCountDate = useCallback((p: Product) => {
+    const ts = getProductCountTimestamp(p, movements);
+    if (!ts) return { formatted: 'Sem registro', relative: 'Nunca contado', textClass: 'text-amber-700 bg-amber-50 border-amber-200', ts: null };
+
+    const d = new Date(ts);
+    const formatted = d.toLocaleDateString('pt-BR') + ' ' + d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+    const daysAgo = Math.floor((Date.now() - ts) / (1000 * 60 * 60 * 24));
+
+    let relative = '';
+    let textClass = 'text-emerald-700 bg-emerald-50 border-emerald-200';
+
+    if (daysAgo <= 0) {
+      relative = 'Hoje';
+    } else if (daysAgo === 1) {
+      relative = 'Ontem';
+    } else if (daysAgo < 30) {
+      relative = `Há ${daysAgo}d`;
+    } else {
+      const months = Math.floor(daysAgo / 30);
+      relative = `Há ${months}m`;
+      textClass = months >= 3 ? 'text-rose-700 bg-rose-50 border-rose-200' : 'text-amber-700 bg-amber-50 border-amber-200';
+    }
+
+    return { formatted, relative, textClass, ts };
+  }, [movements, getProductCountTimestamp]);
+
   const reportFilteredProds = useMemo(() => {
     const t = search.toLowerCase().trim();
+    const now = Date.now();
+    const ONE_DAY = 1000 * 60 * 60 * 24;
+
     let res = prods.filter(p => {
       if (p.nome?.startsWith('[EXCLUÍDO]')) return false;
-      return (p.nome || "").toLowerCase().includes(t) || 
-             (String(p.sku_principal) || "").toLowerCase().includes(t);
+      const matchesSearch = (p.nome || "").toLowerCase().includes(t) || 
+                            (String(p.sku_principal) || "").toLowerCase().includes(t);
+      if (!matchesSearch) return false;
+
+      if (filterWithCountOnly && (!p.ultima_contagem || p.ultima_contagem <= 0)) {
+        return false;
+      }
+
+      const ts = getProductCountTimestamp(p, movements);
+
+      // Inactivity / Period Filter
+      if (reportInactivityFilter === 'recent_30d') {
+        if (!ts || (now - ts) > 30 * ONE_DAY) return false;
+      } else if (reportInactivityFilter === 'sem_contagem_1m') {
+        if (ts && (now - ts) <= 30 * ONE_DAY) return false;
+      } else if (reportInactivityFilter === 'sem_contagem_2m') {
+        if (ts && (now - ts) <= 60 * ONE_DAY) return false;
+      } else if (reportInactivityFilter === 'sem_contagem_3m') {
+        if (ts && (now - ts) <= 90 * ONE_DAY) return false;
+      } else if (reportInactivityFilter === 'sem_contagem_6m') {
+        if (ts && (now - ts) <= 180 * ONE_DAY) return false;
+      } else if (reportInactivityFilter === 'never_counted') {
+        if (ts !== null) return false;
+      }
+
+      // Specific Month Filter (YYYY-MM)
+      if (reportMonthFilter) {
+        if (!ts) return false;
+        const d = new Date(ts);
+        const yearMonth = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        if (yearMonth !== reportMonthFilter) return false;
+      }
+
+      return true;
     });
-    
-    if (filterWithCountOnly) {
-       res = res.filter(p => p.ultima_contagem !== undefined && p.ultima_contagem > 0);
-    }
-    
-    return res.sort((a,b) => (a.nome || "").localeCompare(b.nome || ""));
-  }, [prods, search, filterWithCountOnly]);
+
+    // Sort
+    return res.sort((a, b) => {
+      if (reportSort === 'date_desc') {
+        const tsA = getProductCountTimestamp(a, movements) || 0;
+        const tsB = getProductCountTimestamp(b, movements) || 0;
+        return tsB - tsA;
+      }
+      if (reportSort === 'date_asc') {
+        const tsA = getProductCountTimestamp(a, movements) || 0;
+        const tsB = getProductCountTimestamp(b, movements) || 0;
+        return tsA - tsB;
+      }
+      if (reportSort === 'qty_desc') {
+        return (b.ultima_contagem || 0) - (a.ultima_contagem || 0);
+      }
+      if (reportSort === 'qty_asc') {
+        return (a.ultima_contagem || 0) - (b.ultima_contagem || 0);
+      }
+      // Default name_asc
+      return (a.nome || "").localeCompare(b.nome || "");
+    });
+  }, [prods, movements, search, filterWithCountOnly, reportInactivityFilter, reportMonthFilter, reportSort, getProductCountTimestamp]);
 
   return (
     <div className="flex flex-col md:flex-row h-screen overflow-hidden print:h-auto print:overflow-visible print:bg-white">
@@ -3061,43 +3173,156 @@ const App: React.FC = () => {
           {view === 'report' && (
             <div className="space-y-6 print:space-y-0 print:block">
                <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 print:hidden">
-                  <h2 className="text-2xl font-black uppercase tracking-tighter italic">Relatório de Estoque</h2>
-                  <button onClick={() => window.print()} className="btn-action bg-indigo-600 text-white border-none px-6 w-full md:w-auto py-4">
+                  <div>
+                    <h2 className="text-2xl font-black uppercase tracking-tighter italic">Relatório & Balanço de Estoque</h2>
+                    <p className="text-xs font-bold text-slate-400">Consulte datas da última contagem e identifique SKUs sem auditoria recente.</p>
+                  </div>
+                  <button onClick={() => window.print()} className="btn-action bg-indigo-600 text-white border-none px-6 w-full md:w-auto py-4 shadow-lg shadow-indigo-100">
                     <Icons.Printer size={18} strokeWidth={2.5} /> IMPRIMIR RELATÓRIO
                   </button>
                </div>
+
+               {/* Summary Cards */}
+               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 print:hidden">
+                  <div className="card-neo p-4 border-l-4 border-l-indigo-600 flex flex-col justify-between">
+                     <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">Produtos Exibidos</span>
+                     <span className="text-2xl font-black text-slate-900 mt-1">{reportFilteredProds.length} <span className="text-xs font-bold text-slate-400">SKUs</span></span>
+                  </div>
+                  <div className="card-neo p-4 border-l-4 border-l-emerald-500 flex flex-col justify-between">
+                     <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">Contados Recentes (&le; 30d)</span>
+                     <span className="text-2xl font-black text-emerald-600 mt-1">
+                        {reportFilteredProds.filter(p => {
+                           const info = formatCountDate(p);
+                           return info.ts && (Date.now() - info.ts) <= 30 * 24 * 60 * 60 * 1000;
+                        }).length}
+                     </span>
+                  </div>
+                  <div className="card-neo p-4 border-l-4 border-l-rose-500 flex flex-col justify-between">
+                     <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">Sem Contagem Há +1 Mês / Nunca</span>
+                     <span className="text-2xl font-black text-rose-600 mt-1">
+                        {reportFilteredProds.filter(p => {
+                           const info = formatCountDate(p);
+                           return !info.ts || (Date.now() - info.ts) > 30 * 24 * 60 * 60 * 1000;
+                        }).length}
+                     </span>
+                  </div>
+               </div>
                
                <div className="card-neo p-4 md:p-6 flex flex-col gap-4 print:shadow-none print:border-none print:p-0">
-                  <div className="print:hidden space-y-3">
-                    <div className="relative">
-                      <Icons.Search className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" size={20} strokeWidth={2.5} />
-                      <input 
-                        type="text" 
-                        placeholder="Buscar por nome ou SKU..." 
-                        value={search}
-                        onChange={e => setSearch(e.target.value)}
-                        className="w-full pl-12 pr-4 py-4 bg-slate-50 border-2 border-slate-200 rounded-xl font-bold text-slate-800 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/20 transition-all outline-none"
-                      />
-                    </div>
-                    <label className="flex items-center gap-2 cursor-pointer w-max">
-                      <div className="relative flex items-center">
-                        <input 
-                          type="checkbox" 
-                          checked={filterWithCountOnly}
-                          onChange={e => setFilterWithCountOnly(e.target.checked)}
-                          className="peer sr-only"
-                        />
-                        <div className="w-5 h-5 border-2 border-slate-300 rounded peer-checked:bg-indigo-600 peer-checked:border-indigo-600 transition-colors"></div>
-                        <Icons.Check size={14} className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 text-white opacity-0 peer-checked:opacity-100 transition-opacity" strokeWidth={3} />
-                      </div>
-                      <span className="text-sm font-bold text-slate-600 select-none uppercase tracking-widest text-[10px]">Apenas com Contagem {'>'} 0</span>
-                    </label>
+                  <div className="print:hidden space-y-4">
+                     <div className="relative">
+                       <Icons.Search className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" size={20} strokeWidth={2.5} />
+                       <input 
+                         type="text" 
+                         placeholder="Buscar por nome ou SKU..." 
+                         value={search}
+                         onChange={e => setSearch(e.target.value)}
+                         className="w-full pl-12 pr-4 py-4 bg-slate-50 border-2 border-slate-200 rounded-xl font-bold text-slate-800 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/20 transition-all outline-none"
+                       />
+                     </div>
+
+                     {/* Filters bar */}
+                     <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 bg-slate-50 p-3 rounded-2xl border border-slate-200/80">
+                        {/* Filter by Inactivity */}
+                        <div className="space-y-1">
+                          <label className="text-[10px] font-black text-slate-500 uppercase tracking-wider flex items-center gap-1">
+                            <Icons.Clock size={12} /> Recência da Contagem
+                          </label>
+                          <select 
+                            value={reportInactivityFilter}
+                            onChange={e => setReportInactivityFilter(e.target.value)}
+                            className="w-full p-2.5 text-xs font-bold bg-white border border-slate-200 rounded-xl text-slate-700 outline-none focus:border-indigo-500"
+                          >
+                            <option value="all">Todos os Períodos</option>
+                            <option value="recent_30d">Contados nos últimos 30 dias</option>
+                            <option value="sem_contagem_1m">Sem contagem há +1 mês (+30d)</option>
+                            <option value="sem_contagem_2m">Sem contagem há +2 meses (+60d)</option>
+                            <option value="sem_contagem_3m">Sem contagem há +3 meses (+90d)</option>
+                            <option value="sem_contagem_6m">Sem contagem há +6 meses (+180d)</option>
+                            <option value="never_counted">Nunca contados / Sem registro</option>
+                          </select>
+                        </div>
+
+                        {/* Filter by Month */}
+                        <div className="space-y-1">
+                          <label className="text-[10px] font-black text-slate-500 uppercase tracking-wider flex items-center gap-1">
+                            <Icons.Calendar size={12} /> Mês Específico
+                          </label>
+                          <div className="relative flex items-center">
+                            <input 
+                              type="month"
+                              value={reportMonthFilter}
+                              onChange={e => setReportMonthFilter(e.target.value)}
+                              className="w-full p-2.5 text-xs font-bold bg-white border border-slate-200 rounded-xl text-slate-700 outline-none focus:border-indigo-500"
+                            />
+                            {reportMonthFilter && (
+                              <button 
+                                onClick={() => setReportMonthFilter('')}
+                                className="absolute right-2 text-slate-400 hover:text-slate-600 p-1"
+                                title="Limpar filtro de mês"
+                              >
+                                <Icons.X size={14} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Sorting */}
+                        <div className="space-y-1">
+                          <label className="text-[10px] font-black text-slate-500 uppercase tracking-wider flex items-center gap-1">
+                            <Icons.ArrowUpDown size={12} /> Ordenar por
+                          </label>
+                          <select 
+                            value={reportSort}
+                            onChange={e => setReportSort(e.target.value)}
+                            className="w-full p-2.5 text-xs font-bold bg-white border border-slate-200 rounded-xl text-slate-700 outline-none focus:border-indigo-500"
+                          >
+                            <option value="name_asc">Nome (A-Z)</option>
+                            <option value="date_desc">Contagem mais recente primeiro</option>
+                            <option value="date_asc">Contagem mais antiga primeiro</option>
+                            <option value="qty_desc">Maior quantidade contada</option>
+                            <option value="qty_asc">Menor quantidade contada</option>
+                          </select>
+                        </div>
+
+                        {/* Checkbox / Clear button */}
+                        <div className="flex flex-col justify-end gap-2">
+                          <label className="flex items-center gap-2 cursor-pointer py-1">
+                            <div className="relative flex items-center">
+                              <input 
+                                type="checkbox" 
+                                checked={filterWithCountOnly}
+                                onChange={e => setFilterWithCountOnly(e.target.checked)}
+                                className="peer sr-only"
+                              />
+                              <div className="w-4 h-4 border-2 border-slate-300 rounded peer-checked:bg-indigo-600 peer-checked:border-indigo-600 transition-colors"></div>
+                              <Icons.Check size={12} className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 text-white opacity-0 peer-checked:opacity-100 transition-opacity" strokeWidth={3} />
+                            </div>
+                            <span className="text-[10px] font-bold text-slate-600 select-none uppercase tracking-widest">Qtd Contagem {'>'} 0</span>
+                          </label>
+
+                          {(reportInactivityFilter !== 'all' || reportMonthFilter !== '' || reportSort !== 'name_asc' || filterWithCountOnly || search) && (
+                             <button 
+                               onClick={() => {
+                                 setReportInactivityFilter('all');
+                                 setReportMonthFilter('');
+                                 setReportSort('name_asc');
+                                 setFilterWithCountOnly(false);
+                                 setSearch('');
+                               }}
+                               className="text-[10px] font-black text-rose-600 hover:text-rose-700 uppercase tracking-wider flex items-center gap-1 w-fit"
+                             >
+                               <Icons.XCircle size={12} /> Limpar Filtros
+                             </button>
+                          )}
+                        </div>
+                     </div>
                   </div>
                   
                   <div className="hidden print:block mb-6">
                     <h1 className="text-3xl font-black uppercase italic mb-2">RBV Mapa Estoque</h1>
-                    <h2 className="text-xl font-bold text-slate-600 uppercase">Relatório de Inventário</h2>
-                    <p className="text-sm font-bold text-slate-400 mt-1">Data: {new Date().toLocaleDateString()}</p>
+                    <h2 className="text-xl font-bold text-slate-600 uppercase">Relatório de Inventário & Datas de Contagem</h2>
+                    <p className="text-sm font-bold text-slate-400 mt-1">Data de Emissão: {new Date().toLocaleDateString()}</p>
                   </div>
 
                   <div className="overflow-x-auto print:overflow-visible">
@@ -3105,36 +3330,48 @@ const App: React.FC = () => {
                       <thead>
                         <tr className="border-b-2 border-slate-200">
                           <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500">SKU</th>
-                          <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500">Nome</th>
-                          <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500 text-center">Última Contagem</th>
+                          <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500">Nome / Localização</th>
+                          <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500 text-center">Última Contagem (Qtd)</th>
+                          <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500 text-center">Data da Contagem</th>
                           <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500 text-center text-indigo-500">Estoque Bling</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {reportFilteredProds.map(p => (
-                          <tr key={p.id} className="border-b border-slate-100 last:border-0 hover:bg-slate-50 transition-colors print:border-b print:border-slate-300 print:break-inside-avoid">
-                            <td className="py-3 px-4 font-black text-sm text-slate-800">{p.sku_principal}</td>
-                            <td className="py-3 px-4">
-                              <span className="font-bold text-sm text-slate-700">{p.nome}</span>
-                              {(p.id_rua || p.extras) && (
-                                <div className="flex flex-col mt-1 gap-1">
-                                  {p.extras && <span className="text-[10px] font-bold text-slate-400">{p.extras}</span>}
-                                  {p.id_rua && (
-                                    <span className="text-[10px] inline-flex items-center gap-1 font-bold text-indigo-600 w-fit">
-                                      <Icons.MapPin size={10} strokeWidth={3} />
-                                      RUA {streets.find(s => s.id === p.id_rua)?.nome || '?'} - P{p.numero}/N{p.nivel}{p.lado ? ` (${p.lado})` : ''}
-                                    </span>
-                                  )}
+                        {reportFilteredProds.map(p => {
+                          const dateInfo = formatCountDate(p);
+                          return (
+                            <tr key={p.id} className="border-b border-slate-100 last:border-0 hover:bg-slate-50 transition-colors print:border-b print:border-slate-300 print:break-inside-avoid">
+                              <td className="py-3 px-4 font-black text-sm text-slate-800">{p.sku_principal}</td>
+                              <td className="py-3 px-4">
+                                <span className="font-bold text-sm text-slate-700">{p.nome}</span>
+                                {(p.id_rua || p.extras) && (
+                                  <div className="flex flex-col mt-1 gap-1">
+                                    {p.extras && <span className="text-[10px] font-bold text-slate-400">{p.extras}</span>}
+                                    {p.id_rua && (
+                                      <span className="text-[10px] inline-flex items-center gap-1 font-bold text-indigo-600 w-fit">
+                                        <Icons.MapPin size={10} strokeWidth={3} />
+                                        RUA {streets.find(s => s.id === p.id_rua)?.nome || '?'} - P{p.numero}/N{p.nivel}{p.lado ? ` (${p.lado})` : ''}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-3 px-4 font-black text-lg text-slate-900 text-center">{p.ultima_contagem !== undefined ? p.ultima_contagem : '-'}</td>
+                              <td className="py-3 px-4 text-center">
+                                <div className="flex flex-col items-center gap-1">
+                                  <span className="text-xs font-bold text-slate-700">{dateInfo.formatted}</span>
+                                  <span className={`text-[10px] font-black px-2 py-0.5 rounded-md border ${dateInfo.textClass}`}>
+                                    {dateInfo.relative}
+                                  </span>
                                 </div>
-                              )}
-                            </td>
-                            <td className="py-3 px-4 font-black text-lg text-slate-900 text-center">{p.ultima_contagem}</td>
-                            <td className="py-3 px-4 font-black text-lg text-indigo-600 text-center">{p.estoque_bling !== undefined ? p.estoque_bling : '-'}</td>
-                          </tr>
-                        ))}
+                              </td>
+                              <td className="py-3 px-4 font-black text-lg text-indigo-600 text-center">{p.estoque_bling !== undefined ? p.estoque_bling : '-'}</td>
+                            </tr>
+                          );
+                        })}
                         {reportFilteredProds.length === 0 && (
                           <tr>
-                            <td colSpan={3} className="py-8 text-center text-slate-400 font-bold uppercase text-xs italic">Nenhum produto encontrado</td>
+                            <td colSpan={5} className="py-12 text-center text-slate-400 font-bold uppercase text-xs italic">Nenhum produto encontrado com os filtros selecionados</td>
                           </tr>
                         )}
                       </tbody>

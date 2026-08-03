@@ -9,6 +9,7 @@ export interface Product {
   lado: string;
   image_url: string;
   ultima_contagem?: number;
+  data_ultima_contagem?: number | string;
   id_bling?: string;
   estoque_bling?: number;
 }
