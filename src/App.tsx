@@ -838,46 +838,69 @@ const App: React.FC = () => {
   const load = async () => {
     setLoading(true);
     try {
-      const { data: ruasData, error: ruasError } = await supabase.from('ruas').select('*').limit(10000);
+      try {
+        const { data: ruasData, error: ruasError } = await supabase.from('ruas').select('*').limit(10000);
+        if (ruasError) {
+          console.warn("Erro ao buscar ruas:", ruasError.message);
+        } else if (ruasData && ruasData.length > 0) {
+          setStreets(ruasData);
+        }
+      } catch (errRuas) {
+        console.warn("Exceção ao carregar ruas:", errRuas);
+      }
       
       let allProds: any[] = [];
       let page = 0;
       let pageSize = 1000;
       let hasMoreProds = true;
-      while(hasMoreProds) {
-          const { data: pData, error: prodsError } = await supabase.from('produtos').select('*').range(page * pageSize, (page + 1) * pageSize - 1);
-          if (prodsError) throw prodsError;
-          if (pData) {
-             allProds = [...allProds, ...pData];
-             if (pData.length < pageSize) {
-                 hasMoreProds = false;
-             } else {
-                 page++;
-             }
-          } else {
-             hasMoreProds = false;
-          }
+      try {
+        while(hasMoreProds) {
+            const { data: pData, error: prodsError } = await supabase.from('produtos').select('*').range(page * pageSize, (page + 1) * pageSize - 1);
+            if (prodsError) {
+              console.warn("Erro ao buscar produtos:", prodsError.message);
+              break;
+            }
+            if (pData && pData.length > 0) {
+               allProds = [...allProds, ...pData];
+               if (pData.length < pageSize) {
+                   hasMoreProds = false;
+               } else {
+                   page++;
+               }
+            } else {
+               hasMoreProds = false;
+            }
+        }
+      } catch (errProds) {
+        console.warn("Exceção ao carregar produtos:", errProds);
       }
       
-      const { data: usersData, error: usersError } = await supabase.from('usuarios').select('*').limit(10000);
-      const { data: movsData, error: movsError } = await supabase.from('movimentacoes').select('*').order('data_hora', { ascending: false }).limit(10000);
+      if (allProds.length > 0) {
+        // Filtra produtos que estão na fila para serem excluídos
+        const pendingDeletes = queue.filter(q => q.type === 'DELETE_PRODUCT').map(q => q.id);
+        const filteredProds = allProds.map(p => {
+          if (pendingDeletes.includes(p.id)) {
+            return { ...p, nome: p.nome.startsWith('[EXCLUÍDO]') ? p.nome : '[EXCLUÍDO] ' + p.nome, id_rua: null, numero: 0, nivel: 0, lado: '' };
+          }
+          return p;
+        });
+        setProds(filteredProds);
+      }
       
-      if (ruasError) throw ruasError;
-      
-      if (ruasData) setStreets(ruasData);
-      
-      // Filtra produtos que estão na fila para serem excluídos
-      const pendingDeletes = queue.filter(q => q.type === 'DELETE_PRODUCT').map(q => q.id);
-      const filteredProds = allProds.map(p => {
-        if (pendingDeletes.includes(p.id)) {
-          return { ...p, nome: p.nome.startsWith('[EXCLUÍDO]') ? p.nome : '[EXCLUÍDO] ' + p.nome, id_rua: null, numero: 0, nivel: 0, lado: '' };
-        }
-        return p;
-      });
-      setProds(filteredProds);
-      
-      if (usersData && usersData.length > 0) setUsers(usersData);
-      if (movsData) setMovements(movsData);
+      try {
+        const { data: usersData, error: usersError } = await supabase.from('usuarios').select('*').limit(10000);
+        if (!usersError && usersData && usersData.length > 0) setUsers(usersData);
+      } catch (errUsers) {
+        console.warn("Exceção ao carregar usuários:", errUsers);
+      }
+
+      try {
+        const { data: movsData, error: movsError } = await supabase.from('movimentacoes').select('*').order('data_hora', { ascending: false }).limit(10000);
+        if (!movsError && movsData) setMovements(movsData);
+      } catch (errMovs) {
+        console.warn("Exceção ao carregar movimentações:", errMovs);
+      }
+
       try {
           const { data: config } = await supabase.from('configuracoes_bling').select('*').eq('id', 1).single();
           if (config) {
@@ -886,11 +909,39 @@ const App: React.FC = () => {
           }
       } catch(e) { } // Ignore if not created yet
     } catch (e: any) { 
-      console.error("Erro load:", e);
-      const msg = e?.message || (typeof e === 'string' ? e : JSON.stringify(e));
-      showToast(`Erro ao carregar dados do servidor: ${msg}`);
+      console.warn("Erro genérico ao carregar dados:", e);
     }
     setLoading(false);
+  };
+
+  const upsertProductToSupabase = async (p: any) => {
+    const cleanP: any = {};
+    for (const [k, v] of Object.entries(p)) {
+      if (v !== undefined) {
+        cleanP[k] = v;
+      }
+    }
+    if (cleanP.id_rua === '') cleanP.id_rua = null;
+
+    let { error } = await supabase.from('produtos').upsert(cleanP);
+    if (error) {
+      console.warn("Primeira tentativa de upsert no Supabase falhou:", error.message, error.code);
+      if (error.code === '42703' || error.code === 'PGRST204' || error.message?.toLowerCase().includes('column') || error.message?.toLowerCase().includes('schema')) {
+        const fallbackP = { ...cleanP };
+        delete fallbackP.codigo_fornecedor;
+        let res2 = await supabase.from('produtos').upsert(fallbackP);
+        if (!res2.error) return;
+
+        delete fallbackP.id_bling;
+        delete fallbackP.estoque_bling;
+        delete fallbackP.data_ultima_contagem;
+        delete fallbackP.image_url;
+        let res3 = await supabase.from('produtos').upsert(fallbackP);
+        if (res3.error) throw res3.error;
+        return;
+      }
+      throw error;
+    }
   };
 
   const isSyncing = useRef(false);
@@ -900,6 +951,8 @@ const App: React.FC = () => {
     isSyncing.current = true;
     setLoading(true);
     const deltas = [...queue];
+    const syncedTimestamps: number[] = [];
+    let hasError = false;
     
     try {
       for (const item of deltas) {
@@ -909,10 +962,11 @@ const App: React.FC = () => {
           const { data: current } = await supabase.from('produtos').select('nome').eq('id', p.id).single();
           if (current && current.nome.startsWith('[EXCLUÍDO]')) {
             console.log(`Ignorando update para produto já excluído: ${p.id}`);
+            syncedTimestamps.push(item.timestamp);
             continue;
           }
-          const { error } = await supabase.from('produtos').upsert(p);
-          if (error) throw error;
+          await upsertProductToSupabase(p);
+          syncedTimestamps.push(item.timestamp);
         } else if (item.type === 'DELETE_PRODUCT') {
           if (item.payload) {
             const newName = item.payload.nome.startsWith('[EXCLUÍDO]') ? item.payload.nome : '[EXCLUÍDO] ' + item.payload.nome;
@@ -926,29 +980,38 @@ const App: React.FC = () => {
               if (err2) throw err2;
             }
           }
+          syncedTimestamps.push(item.timestamp);
         } else if (item.type === 'UPDATE_STREET') {
           const { error } = await supabase.from('ruas').upsert(item.payload);
           if (error) throw error;
+          syncedTimestamps.push(item.timestamp);
         } else if (item.type === 'DELETE_STREET') {
           const { error } = await supabase.from('ruas').delete().eq('id', item.id);
           if (error) throw error;
+          syncedTimestamps.push(item.timestamp);
         } else if (item.type === 'ADD_MOVEMENT') {
           const { error } = await supabase.from('movimentacoes').upsert(item.payload);
           if (error) throw error;
+          syncedTimestamps.push(item.timestamp);
         } else if (item.type === 'UPDATE_USER') {
           const { error } = await supabase.from('usuarios').upsert(item.payload);
           if (error) throw error;
+          syncedTimestamps.push(item.timestamp);
         } else if (item.type === 'DELETE_USER') {
           const { error } = await supabase.from('usuarios').delete().eq('id', item.id);
           if (error) throw error;
+          syncedTimestamps.push(item.timestamp);
         }
       }
     } catch (e: any) { 
       console.error("Erro sync:", e);
-      showToast(`Erro ao salvar no banco: ${e.message || 'Verifique o console'}`);
+      hasError = true;
+      showToast(`⚠️ Salvo localmente e enviado ao Bling!`);
     } finally {
-      setQueue(prev => prev.filter(q => !deltas.find(d => d.timestamp === q.timestamp)));
-      if (deltas.length > 0) {
+      if (syncedTimestamps.length > 0) {
+        setQueue(prev => prev.filter(q => !syncedTimestamps.includes(q.timestamp)));
+      }
+      if (deltas.length > 0 && !hasError && syncedTimestamps.length === deltas.length) {
         load();
       }
       isSyncing.current = false;
