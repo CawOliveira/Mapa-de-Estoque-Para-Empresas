@@ -263,6 +263,70 @@ const App: React.FC = () => {
       }
   };
 
+  const handleSyncTodayBlingProducts = async () => {
+    const todayProds = prods.filter(p => {
+      if (!p.id_bling || parseFloat(String(p.id_bling)) <= 0) return false;
+      const ts = getProductCountTimestamp(p, movements);
+      if (!ts) return false;
+      const d = new Date(ts);
+      const today = new Date();
+      return d.getFullYear() === today.getFullYear() &&
+             d.getMonth() === today.getMonth() &&
+             d.getDate() === today.getDate();
+    });
+
+    const uniqueMap = new Map<string, Product>();
+    for (const p of todayProds) {
+      if (p.id_bling) uniqueMap.set(p.id_bling, p);
+    }
+    const uniqueTodayBling = Array.from(uniqueMap.values());
+
+    if (uniqueTodayBling.length === 0) {
+      showToast("Nenhum produto com ID do Bling foi contado no dia de hoje.");
+      return;
+    }
+
+    if (!window.confirm(`Foram encontrados ${uniqueTodayBling.length} produto(s) com ID do Bling contados HOJE.\n\nDeseja enviar os novos SKUs e Códigos do Fornecedor para substituir no Bling agora?`)) {
+      return;
+    }
+
+    setSyncingBling(true);
+    let success = 0;
+    let fail = 0;
+
+    try {
+      const { updateBlingProduct } = await import('./services/bling');
+      for (let i = 0; i < uniqueTodayBling.length; i++) {
+        const p = uniqueTodayBling[i];
+        setSyncProgress(`Atualizando Bling (${i + 1}/${uniqueTodayBling.length}): ${p.sku_principal}`);
+        try {
+          await updateBlingProduct(Number(p.id_bling), {
+            codigo: p.sku_principal,
+            nome: p.nome,
+            codigo_fornecedor: p.codigo_fornecedor
+          });
+          success++;
+        } catch (err: any) {
+          console.error(`Erro ao atualizar produto no Bling (${p.sku_principal}):`, err);
+          fail++;
+        }
+      }
+    } catch (err: any) {
+      showToast("Erro no serviço do Bling: " + err.message);
+    } finally {
+      setSyncingBling(false);
+      setSyncProgress('');
+    }
+
+    if (success > 0 && fail === 0) {
+      showToast(`✅ ${success} produto(s) contados hoje atualizados no Bling!`);
+    } else if (success > 0) {
+      showToast(`⚠️ ${success} atualizado(s) no Bling, ${fail} falharam.`);
+    } else {
+      showToast(`❌ Falha ao atualizar produtos no Bling.`);
+    }
+  };
+
   const handleSyncBling = async () => {
       setSyncingBling(true);
       setSyncProgress("Baixando do Bling...");
@@ -3726,6 +3790,32 @@ const App: React.FC = () => {
                     {syncingBling && syncProgress && <span className="text-[10px] text-slate-400 font-bold tracking-widest uppercase">{syncProgress}</span>}
                   </button>
                 </div>
+              </div>
+
+              {/* CARD DE SINCRONIZAÇÃO EM LOTE DOS PRODUTOS CONTADOS HOJE */}
+              <div className="card-neo p-6 space-y-4 max-w-2xl bg-emerald-500/10 border-2 border-emerald-500/30">
+                <div className="flex items-start gap-3">
+                  <div className="p-3 bg-emerald-500 text-white rounded-xl shrink-0 shadow-md">
+                    <Icons.RefreshCw size={24} className={syncingBling ? "animate-spin" : ""} />
+                  </div>
+                  <div>
+                    <h3 className="font-black text-lg text-slate-800 uppercase tracking-tight flex items-center gap-2">
+                      Substituir SKUs no Bling (Contados Hoje)
+                    </h3>
+                    <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                      Substitui no Bling o SKU antigo pelo <strong>Novo SKU Principal</strong> e vincula o <strong>Código do Fornecedor</strong> para todos os produtos contados no dia de hoje. Não cria produtos duplicados!
+                    </p>
+                  </div>
+                </div>
+
+                <button 
+                  className="btn-action bg-emerald-600 text-white w-full py-4 border-none justify-center font-black text-sm shadow-lg hover:bg-emerald-700 transition-all flex items-center gap-2"
+                  onClick={handleSyncTodayBlingProducts}
+                  disabled={syncingBling}
+                >
+                  <Icons.Upload size={20} />
+                  {syncingBling && syncProgress ? syncProgress : "ATUALIZAR SKUS DOS CONTADOS HOJE NO BLING"}
+                </button>
               </div>
             </div>
           )}
