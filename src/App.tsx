@@ -836,8 +836,10 @@ const App: React.FC = () => {
     let result = prods.filter(p => {
       if (p.nome?.startsWith('[EXCLUÍDO]')) return false;
       const extras = (p.extras || "").toLowerCase();
+      const codForn = (p.codigo_fornecedor || "").toLowerCase();
       const m = (p.nome || "").toLowerCase().includes(t) || 
                 (String(p.sku_principal) || "").toLowerCase().includes(t) ||
+                codForn.includes(t) ||
                 extras.includes(t);
       
       if (filter === 'pending') {
@@ -903,6 +905,7 @@ const App: React.FC = () => {
       const matchesSearch = !historySearch || 
         (product?.nome?.toLowerCase()?.includes(searchLower)) ||
         (product?.sku_principal?.toLowerCase()?.includes(searchLower)) ||
+        (product?.codigo_fornecedor?.toLowerCase()?.includes(searchLower)) ||
         (m.nome_produto?.toLowerCase()?.includes(searchLower)) ||
         (m.sku_produto?.toLowerCase()?.includes(searchLower)) ||
         (m.detalhes?.toLowerCase()?.includes(searchLower)) ||
@@ -1168,7 +1171,9 @@ const App: React.FC = () => {
     let res = prods.filter(p => {
       if (p.nome?.startsWith('[EXCLUÍDO]')) return false;
       const matchesSearch = (p.nome || "").toLowerCase().includes(t) || 
-                            (String(p.sku_principal) || "").toLowerCase().includes(t);
+                            (String(p.sku_principal) || "").toLowerCase().includes(t) ||
+                            (p.codigo_fornecedor || "").toLowerCase().includes(t) ||
+                            (p.extras || "").toLowerCase().includes(t);
       if (!matchesSearch) return false;
 
       if (filterWithCountOnly && (!p.ultima_contagem || p.ultima_contagem <= 0)) {
@@ -1225,6 +1230,39 @@ const App: React.FC = () => {
       return (a.nome || "").localeCompare(b.nome || "");
     });
   }, [prods, movements, search, filterWithCountOnly, reportInactivityFilter, reportMonthFilter, reportSort, getProductCountTimestamp]);
+
+  const handleExportReportCSV = () => {
+    if (reportFilteredProds.length === 0) {
+      showToast("Nenhum produto no relatório para exportar.");
+      return;
+    }
+    const headers = ["SKU_Atual", "SKU_Antigo_Fornecedor", "Nome_Produto", "Vinc_Extras", "Localizacao", "Ultima_Contagem_Qtd", "Data_Contagem", "Estoque_Bling"];
+    const rows = reportFilteredProds.map(p => {
+      const dateInfo = formatCountDate(p);
+      const loc = p.id_rua ? `RUA ${streets.find(s => s.id === p.id_rua)?.nome || '?'} - P${p.numero}/N${p.nivel}${p.lado ? ` (${p.lado})` : ''}` : 'Sem local';
+      const oldSkuOrForn = p.codigo_fornecedor || p.extras || '';
+      return [
+        `"${(p.sku_principal || '').replace(/"/g, '""')}"`,
+        `"${oldSkuOrForn.replace(/"/g, '""')}"`,
+        `"${(p.nome || '').replace(/"/g, '""')}"`,
+        `"${(p.extras || '').replace(/"/g, '""')}"`,
+        `"${loc.replace(/"/g, '""')}"`,
+        p.ultima_contagem !== undefined ? p.ultima_contagem : '',
+        `"${dateInfo.formatted}"`,
+        p.estoque_bling !== undefined ? p.estoque_bling : ''
+      ].join(',');
+    });
+
+    const csvContent = "data:text/csv;charset=utf-8,\uFEFF" + [headers.join(','), ...rows].join('\n');
+    const encodedUri = encodeURI(csvContent);
+    const link = document.createElement("a");
+    link.setAttribute("href", encodedUri);
+    link.setAttribute("download", `relatorio_estoque_skus_${new Date().toISOString().slice(0, 10)}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    showToast("Relatório exportado em CSV com sucesso!");
+  };
 
   return (
     <div className="flex flex-col md:flex-row h-screen overflow-hidden print:h-auto print:overflow-visible print:bg-white">
@@ -2031,7 +2069,7 @@ const App: React.FC = () => {
                                 </div>
 
                                 <div className="pt-3 border-t border-slate-100">
-                                   <div className="mb-3 flex gap-4">
+                                   <div className="mb-2 flex gap-4">
                                       <div className="text-left">
                                          <p className="text-indigo-600 text-[10px] font-black uppercase mb-1">NÍVEL</p>
                                          <div className="loc-highlight">
@@ -2039,11 +2077,27 @@ const App: React.FC = () => {
                                          </div>
                                       </div>
                                       <div className="text-left">
-                                         <p className="text-emerald-600 text-[10px] font-black uppercase mb-1">ÚLT. CONT.</p>
+                                         <p className="text-emerald-600 text-[10px] font-black uppercase mb-1">ÚLT. CONT. (QTD)</p>
                                          <div className="loc-highlight !bg-emerald-50 !text-emerald-700 !border-emerald-200">
                                             {p.ultima_contagem ?? 0}
                                          </div>
                                       </div>
+                                   </div>
+
+                                   {/* BANNER DATA DA ÚLTIMA CONTAGEM (GRANDONA E VISÍVEL) */}
+                                   <div className="bg-slate-900 text-white rounded-xl p-3 my-3 flex items-center justify-between shadow-md border border-slate-800">
+                                     <div className="flex items-center gap-2.5">
+                                       <div className="p-2 bg-emerald-500/20 text-emerald-400 rounded-lg shrink-0">
+                                         <Icons.Calendar size={20} strokeWidth={2.5} />
+                                       </div>
+                                       <div className="flex flex-col">
+                                         <span className="text-[9px] font-black uppercase tracking-wider text-slate-400">DATA DA ÚLTIMA CONTAGEM</span>
+                                         <span className="text-sm font-black text-white font-mono tracking-tight">{formatCountDate(p).formatted}</span>
+                                       </div>
+                                     </div>
+                                     <span className={`text-[10px] font-black px-2.5 py-1 rounded-lg border shrink-0 ${formatCountDate(p).textClass}`}>
+                                       {formatCountDate(p).relative}
+                                     </span>
                                    </div>
                                    
                                    <div className="flex flex-wrap gap-2">
@@ -2103,21 +2157,37 @@ const App: React.FC = () => {
                             </div>
 
                             <div className="pt-3 border-t border-slate-100">
-                               <div className="mb-3 flex gap-4">
+                               <div className="mb-2 flex gap-4">
                                   {rua ? (
-                                     <div className="text-left">
+                                     <div className="text-left w-full">
                                         <p className="text-indigo-600 text-xs font-black uppercase mb-1">RUA {rua.nome} {p.lado ? `(LADO ${p.lado})` : ''}</p>
-                                        <div className="flex gap-4">
+                                        <div className="flex gap-4 items-center">
                                            <div className="loc-highlight text-2xl py-3">
                                               P{p.numero} <span className="text-slate-200">/</span> N{p.nivel}
                                            </div>
-                                           <div className="loc-highlight !bg-emerald-50 !text-emerald-700 !border-emerald-200 text-2xl py-3 px-6">
-                                              <span className="text-[8px] block opacity-50">ÚLT. CONT.</span>
+                                           <div className="loc-highlight !bg-emerald-50 !text-emerald-700 !border-emerald-200 text-2xl py-2 px-5 text-center">
+                                              <span className="text-[8px] block opacity-50">ÚLT. CONT. (QTD)</span>
                                               {p.ultima_contagem ?? 0}
                                            </div>
                                         </div>
                                      </div>
                                   ) : <span className="text-amber-600 font-black uppercase text-xs italic">Não alocado</span>}
+                               </div>
+
+                               {/* BANNER DATA DA ÚLTIMA CONTAGEM (GRANDONA E VISÍVEL) */}
+                               <div className="bg-slate-900 text-white rounded-xl p-3 my-3 flex items-center justify-between shadow-md border border-slate-800">
+                                 <div className="flex items-center gap-2.5">
+                                   <div className="p-2 bg-emerald-500/20 text-emerald-400 rounded-lg shrink-0">
+                                     <Icons.Calendar size={20} strokeWidth={2.5} />
+                                   </div>
+                                   <div className="flex flex-col">
+                                     <span className="text-[9px] font-black uppercase tracking-wider text-slate-400">DATA DA ÚLTIMA CONTAGEM</span>
+                                     <span className="text-sm font-black text-white font-mono tracking-tight">{formatCountDate(p).formatted}</span>
+                                   </div>
+                                 </div>
+                                 <span className={`text-[10px] font-black px-2.5 py-1 rounded-lg border shrink-0 ${formatCountDate(p).textClass}`}>
+                                   {formatCountDate(p).relative}
+                                 </span>
                                </div>
                                
                                <div className="flex flex-wrap gap-2">
@@ -2390,6 +2460,21 @@ const App: React.FC = () => {
 
                     const idToSave = editItem ? editItem.id : (clonedProduct ? `p_${Date.now()}_clone` : `p_${Date.now()}`);
                     const newUc = Math.max(0, Number(fd.get('uc') || 0));
+                    const rawDateUc = fd.get('data_uc') ? String(fd.get('data_uc')) : '';
+                    let parsedCountDate: number | undefined = undefined;
+                    if (rawDateUc) {
+                      const t = new Date(rawDateUc).getTime();
+                      if (!isNaN(t) && t > 0) parsedCountDate = t;
+                    }
+                    if (!parsedCountDate) {
+                      const existingItem = editItem || clonedProduct;
+                      if (existingItem?.data_ultima_contagem) {
+                        const t = typeof existingItem.data_ultima_contagem === 'number' ? existingItem.data_ultima_contagem : new Date(existingItem.data_ultima_contagem).getTime();
+                        if (!isNaN(t) && t > 0) parsedCountDate = t;
+                      } else if (newUc > 0) {
+                        parsedCountDate = Date.now();
+                      }
+                    }
                     
                     const p: Product = {
                       id: idToSave,
@@ -2403,6 +2488,7 @@ const App: React.FC = () => {
                       lado: targetLado,
                       image_url: String(fd.get('img')),
                       ultima_contagem: newUc,
+                      data_ultima_contagem: parsedCountDate,
                       id_bling: editItem?.id_bling || clonedProduct?.id_bling,
                       estoque_bling: editItem?.estoque_bling || clonedProduct?.estoque_bling
                     };
@@ -2415,6 +2501,7 @@ const App: React.FC = () => {
                         extras: p.extras,
                         image_url: p.image_url,
                         ultima_contagem: newUc,
+                        data_ultima_contagem: parsedCountDate,
                         id_bling: p.id_bling,
                         estoque_bling: p.estoque_bling
                     }));
@@ -2428,6 +2515,7 @@ const App: React.FC = () => {
                             extras: p.extras,
                             image_url: p.image_url,
                             ultima_contagem: newUc,
+                            data_ultima_contagem: parsedCountDate,
                             id_bling: p.id_bling,
                             estoque_bling: p.estoque_bling
                        }));
@@ -2492,6 +2580,24 @@ const App: React.FC = () => {
                         detalhes: `Cadastro inicial do produto`
                       });
                     }
+
+                    // Sincronizar alterações de SKU, Nome e Código de Fornecedor com o Bling
+                    if (p.id_bling && parseFloat(String(p.id_bling)) > 0) {
+                      const blingId = Number(p.id_bling);
+                      import('./services/bling').then(({ updateBlingProduct }) => {
+                        updateBlingProduct(blingId, {
+                          codigo: p.sku_principal,
+                          nome: p.nome,
+                          codigo_fornecedor: p.codigo_fornecedor
+                        }).then(() => {
+                          showToast("✅ Produto e SKU sincronizados no Bling!");
+                        }).catch(err => {
+                          console.error("Erro ao atualizar produto no Bling:", err);
+                          showToast(`⚠️ Salvo localmente. Bling: ${err.message || 'Erro de sincronização'}`);
+                        });
+                      }).catch(err => console.error(err));
+                    }
+
                     setEditItem(null); setShowProdModal(false); setClonedProduct(null); setRawText("");
                     showToast(editItem ? 'Produto atualizado' : 'Produto cadastrado');
                   }} className="space-y-4">
@@ -2500,6 +2606,11 @@ const App: React.FC = () => {
                         const instances = prods.filter(p => !p.nome.startsWith('[EXCLUÍDO]') && p.sku_principal === (editItem?.sku_principal || clonedProduct?.sku_principal || ''));
                         const sortedInstances = [...instances].sort((a,b) => a.id.localeCompare(b.id));                
                         const isClone = (editItem && editItem.id !== sortedInstances[0]?.id) || !!clonedProduct;
+                        const itemForDate = editItem || (clonedProduct ? (clonedProduct as Product) : null);
+                        const countTs = itemForDate ? getProductCountTimestamp(itemForDate, movements) : null;
+                        const defaultDateStr = countTs 
+                          ? new Date(countTs - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16) 
+                          : '';
                         
                         return (
                           <>
@@ -2541,18 +2652,24 @@ const App: React.FC = () => {
                                 <label className="font-bold text-[10px] uppercase ml-1">Código do Fornecedor (SKU Antigo)</label>
                                 <input ref={codigoFornecedorRef} name="cod_forn" defaultValue={editItem?.codigo_fornecedor || clonedProduct?.codigo_fornecedor || ''} readOnly={isClone} placeholder="Ex: FORN-1234" className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500' : ''}`} />
                              </div>
-                             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                                 <div className="space-y-1">
                                   <div className="flex justify-between items-center"><label className="font-bold text-[10px] uppercase ml-1">Código SKU</label>{!isClone && (<button type="button" onClick={handleGenerateSingleSkuInForm} disabled={generatingSkuInForm} className="text-[10px] font-black uppercase text-indigo-600 hover:text-indigo-800 flex items-center gap-1 bg-indigo-50 px-2 py-0.5 rounded-lg border border-indigo-200 transition-all hover:bg-indigo-100">{generatingSkuInForm ? (<><Icons.RefreshCw className="animate-spin" size={12} /> Gerando...</>) : (<><Icons.Sparkles size={12} className="text-indigo-500" /> Gerar SKU (IA)</>)}</button>)}</div>
                                   <input ref={skuRef} name="s" defaultValue={editItem?.sku_principal || clonedProduct?.sku_principal} readOnly={isClone} placeholder="Código" required className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500' : ''}`} />
                                 </div>
                                 <div className="space-y-1">
-                                  <label className="font-bold text-[10px] uppercase ml-1">Última Contagem</label>
+                                  <label className="font-bold text-[10px] uppercase ml-1">Link da Imagem</label>
+                                  <input name="img" defaultValue={editItem?.image_url || clonedProduct?.image_url} readOnly={isClone} placeholder="https://..." className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500' : ''}`} />
+                                </div>
+                                <div className="space-y-1">
+                                  <label className="font-bold text-[10px] uppercase ml-1">Última Contagem (Qtd)</label>
                                   <input name="uc" type="number" min="0" defaultValue={editItem?.ultima_contagem ?? clonedProduct?.ultima_contagem ?? 0} readOnly={isClone} onFocus={(e) => isClone && e.target.blur()} placeholder="Qtd" className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
                                 </div>
                                 <div className="space-y-1">
-                                  <label className="font-bold text-[10px] uppercase ml-1">Link da Imagem</label>
-                                  <input name="img" defaultValue={editItem?.image_url || clonedProduct?.image_url} readOnly={isClone} placeholder="https://..." className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500' : ''}`} />
+                                  <label className="font-bold text-[10px] uppercase ml-1 text-emerald-700 flex items-center gap-1">
+                                    <Icons.Calendar size={12} className="text-emerald-600" /> Data e Hora da Última Contagem
+                                  </label>
+                                  <input name="data_uc" type="datetime-local" defaultValue={defaultDateStr} readOnly={isClone} onFocus={(e) => isClone && e.target.blur()} className={`w-full rounded-xl font-bold ${isClone ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : 'border-emerald-200 focus:border-emerald-500 bg-emerald-50/20'}`} />
                                 </div>
                              </div>
                           </>
@@ -2723,6 +2840,7 @@ const App: React.FC = () => {
                       const searchLower = userHistorySku.toLowerCase();
                       const matchesSku = !userHistorySku || 
                                          (product?.sku_principal?.toLowerCase()?.includes(searchLower)) ||
+                                         (product?.codigo_fornecedor?.toLowerCase()?.includes(searchLower)) ||
                                          (product?.nome?.toLowerCase()?.includes(searchLower)) ||
                                          (m.sku_produto?.toLowerCase()?.includes(searchLower)) ||
                                          (m.nome_produto?.toLowerCase()?.includes(searchLower));
@@ -3329,11 +3447,16 @@ const App: React.FC = () => {
                <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 print:hidden">
                   <div>
                     <h2 className="text-2xl font-black uppercase tracking-tighter italic">Relatório & Balanço de Estoque</h2>
-                    <p className="text-xs font-bold text-slate-400">Consulte datas da última contagem e identifique SKUs sem auditoria recente.</p>
+                    <p className="text-xs font-bold text-slate-400">Consulte datas da última contagem, SKUs atuais e antigos para alinhamento e auditoria.</p>
                   </div>
-                  <button onClick={() => window.print()} className="btn-action bg-indigo-600 text-white border-none px-6 w-full md:w-auto py-4 shadow-lg shadow-indigo-100">
-                    <Icons.Printer size={18} strokeWidth={2.5} /> IMPRIMIR RELATÓRIO
-                  </button>
+                  <div className="flex flex-col sm:flex-row items-center gap-2 w-full md:w-auto">
+                    <button onClick={handleExportReportCSV} className="btn-action bg-slate-800 text-white border-none px-5 py-4 text-xs font-bold shadow-md hover:bg-slate-900 w-full sm:w-auto flex items-center justify-center gap-2">
+                      <Icons.Download size={16} strokeWidth={2.5} /> EXPORTAR CSV
+                    </button>
+                    <button onClick={() => window.print()} className="btn-action bg-indigo-600 text-white border-none px-6 py-4 shadow-lg shadow-indigo-100 w-full sm:w-auto flex items-center justify-center gap-2">
+                      <Icons.Printer size={18} strokeWidth={2.5} /> IMPRIMIR RELATÓRIO
+                    </button>
+                  </div>
                </div>
 
                {/* Summary Cards */}
@@ -3483,7 +3606,8 @@ const App: React.FC = () => {
                     <table className="w-full text-left border-collapse">
                       <thead>
                         <tr className="border-b-2 border-slate-200">
-                          <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500">SKU</th>
+                          <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500">SKU Atual</th>
+                          <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-amber-600">SKU Antigo / Cód. Fornecedor</th>
                           <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500">Nome / Localização</th>
                           <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500 text-center">Última Contagem (Qtd)</th>
                           <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500 text-center">Data da Contagem</th>
@@ -3493,14 +3617,24 @@ const App: React.FC = () => {
                       <tbody>
                         {reportFilteredProds.map(p => {
                           const dateInfo = formatCountDate(p);
+                          const oldSku = p.codigo_fornecedor || p.extras || '';
                           return (
                             <tr key={p.id} className="border-b border-slate-100 last:border-0 hover:bg-slate-50 transition-colors print:border-b print:border-slate-300 print:break-inside-avoid">
                               <td className="py-3 px-4 font-black text-sm text-slate-800">{p.sku_principal}</td>
+                              <td className="py-3 px-4 font-mono font-bold text-xs">
+                                {oldSku ? (
+                                  <span className="bg-amber-50 text-amber-800 border border-amber-200/80 px-2 py-1 rounded-md inline-block">
+                                    {oldSku}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-300">-</span>
+                                )}
+                              </td>
                               <td className="py-3 px-4">
                                 <span className="font-bold text-sm text-slate-700">{p.nome}</span>
-                                {(p.id_rua || p.extras) && (
+                                {(p.id_rua || (p.extras && p.extras !== oldSku)) && (
                                   <div className="flex flex-col mt-1 gap-1">
-                                    {p.extras && <span className="text-[10px] font-bold text-slate-400">{p.extras}</span>}
+                                    {p.extras && p.extras !== oldSku && <span className="text-[10px] font-bold text-slate-400">{p.extras}</span>}
                                     {p.id_rua && (
                                       <span className="text-[10px] inline-flex items-center gap-1 font-bold text-indigo-600 w-fit">
                                         <Icons.MapPin size={10} strokeWidth={3} />
@@ -3525,7 +3659,7 @@ const App: React.FC = () => {
                         })}
                         {reportFilteredProds.length === 0 && (
                           <tr>
-                            <td colSpan={5} className="py-12 text-center text-slate-400 font-bold uppercase text-xs italic">Nenhum produto encontrado com os filtros selecionados</td>
+                            <td colSpan={6} className="py-12 text-center text-slate-400 font-bold uppercase text-xs italic">Nenhum produto encontrado com os filtros selecionados</td>
                           </tr>
                         )}
                       </tbody>

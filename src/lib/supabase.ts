@@ -7,19 +7,24 @@ export const isSupabaseConfigured = !!(supabaseUrl && supabaseAnonKey);
 
 export const supabase = isSupabaseConfigured 
   ? createClient(supabaseUrl, supabaseAnonKey)
-  : {
+  : ({
       from: () => {
-        const mock = {
-          select: () => mock,
-          eq: () => mock,
-          order: () => mock,
-          limit: () => mock,
-          single: () => mock,
-          upsert: () => Promise.resolve({ data: null, error: null }),
-          delete: () => mock,
-          then: (resolve: any) => resolve({ data: [], error: null }),
-          catch: (reject: any) => reject(new Error("Supabase not configured")),
+        const createMockBuilder = (isSingle = false) => {
+          const builder: any = {
+            then: (resolve: any) => resolve({ data: isSingle ? null : [], error: null }),
+            catch: (reject: any) => reject({ data: isSingle ? null : [], error: null }),
+          };
+          return new Proxy(builder, {
+            get: (target, prop) => {
+              if (prop === 'then') return target.then;
+              if (prop === 'catch') return target.catch;
+              if (prop === 'single') return () => createMockBuilder(true);
+              return () => builder;
+            }
+          });
         };
-        return mock;
+        return createMockBuilder();
       }
-    } as any;
+    } as any);
+
+
