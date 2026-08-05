@@ -559,7 +559,42 @@ const App: React.FC = () => {
       });
     }
 
-    showToast(`${updates.length} produtos atualizados com novos SKUs padronizados!`);
+    // Sync with Bling API directly (only updating existing products in Bling)
+    let blingSuccessCount = 0;
+    let blingFailCount = 0;
+    try {
+      const { updateBlingProduct } = await import('./services/bling');
+      for (const u of updates) {
+        const prod = prods.find(p => p.id === u.id);
+        if (!prod) continue;
+        const codForn = u.oldSku || prod.codigo_fornecedor || '';
+        try {
+          if (prod.id_bling && parseFloat(String(prod.id_bling)) > 0) {
+            await updateBlingProduct(Number(prod.id_bling), {
+              codigo: u.newSku,
+              nome: prod.nome,
+              codigo_fornecedor: codForn
+            });
+            blingSuccessCount++;
+          }
+        } catch (bErr: any) {
+          console.error(`Erro ao sincronizar SKU no Bling para ${prod.nome}:`, bErr);
+          blingFailCount++;
+        }
+      }
+    } catch (importErr) {
+      console.error("Erro ao carregar serviço do Bling:", importErr);
+    }
+
+    if (blingSuccessCount > 0 && blingFailCount === 0) {
+      showToast(`✅ ${updates.length} produtos atualizados localmente e no Bling!`);
+    } else if (blingSuccessCount > 0 && blingFailCount > 0) {
+      showToast(`⚠️ ${blingSuccessCount} atualizados no Bling, ${blingFailCount} falharam. Atualizados no sistema.`);
+    } else if (blingFailCount > 0) {
+      showToast(`⚠️ Atualizados no sistema. Bling retornou erro para ${blingFailCount} item(ns).`);
+    } else {
+      showToast(`${updates.length} produtos atualizados com novos SKUs padronizados!`);
+    }
   };
 
   const showToast = (msg: string) => {

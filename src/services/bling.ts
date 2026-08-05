@@ -220,7 +220,10 @@ export const updateBlingProduct = async (produtoId: number, data: { codigo?: str
     const payload: any = {};
     if (data.nome) payload.nome = data.nome;
     if (data.codigo) payload.codigo = data.codigo;
-    if (data.codigo_fornecedor) payload.codigoItemFornecedor = data.codigo_fornecedor;
+    if (data.codigo_fornecedor) {
+        payload.codigoItemFornecedor = data.codigo_fornecedor;
+        payload.fornecedor = { codigoItem: data.codigo_fornecedor };
+    }
 
     const res = await fetch(`${BLING_API_BASE}/produtos/${produtoId}`, {
         method: 'PUT',
@@ -255,6 +258,7 @@ export const createBlingProduct = async (data: { codigo: string; nome: string; c
     };
     if (data.codigo_fornecedor) {
         payload.codigoItemFornecedor = data.codigo_fornecedor;
+        payload.fornecedor = { codigoItem: data.codigo_fornecedor };
     }
 
     const res = await fetch(`${BLING_API_BASE}/produtos`, {
