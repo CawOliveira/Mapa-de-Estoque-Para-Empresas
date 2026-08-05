@@ -293,12 +293,18 @@ const App: React.FC = () => {
     setSyncingBling(true);
     let success = 0;
     let fail = 0;
+    const errorsList: string[] = [];
 
     try {
       const { updateBlingProduct } = await import('./services/bling');
       for (let i = 0; i < uniqueTodayBling.length; i++) {
         const p = uniqueTodayBling[i];
-        setSyncProgress(`Atualizando Bling (${i + 1}/${uniqueTodayBling.length}): ${p.sku_principal}`);
+        const statusMsg = `(${i + 1}/${uniqueTodayBling.length}) Processando: ${p.sku_principal} - ${p.nome}`;
+        setSyncProgress(statusMsg);
+
+        // Pause breve entre requisições para respeitar o limite da API do Bling e permitir atualização visual na tela
+        await new Promise(resolve => setTimeout(resolve, 500));
+
         try {
           await updateBlingProduct(Number(p.id_bling), {
             codigo: p.sku_principal,
@@ -308,6 +314,8 @@ const App: React.FC = () => {
           success++;
         } catch (err: any) {
           console.error(`Erro ao atualizar produto no Bling (${p.sku_principal}):`, err);
+          const msg = err?.message || 'Erro desconhecido';
+          errorsList.push(`${p.sku_principal}: ${msg}`);
           fail++;
         }
       }
@@ -319,11 +327,11 @@ const App: React.FC = () => {
     }
 
     if (success > 0 && fail === 0) {
-      showToast(`✅ ${success} produto(s) contados hoje atualizados no Bling!`);
+      showToast(`✅ ${success} produto(s) contados hoje foram atualizados com sucesso no Bling!`);
     } else if (success > 0) {
-      showToast(`⚠️ ${success} atualizado(s) no Bling, ${fail} falharam.`);
+      showToast(`⚠️ ${success} atualizados no Bling. ${fail} falharam: ${errorsList.join(' | ')}`);
     } else {
-      showToast(`❌ Falha ao atualizar produtos no Bling.`);
+      showToast(`❌ Todos os ${fail} itens falharam no Bling: ${errorsList.slice(0, 2).join(' | ')}`);
     }
   };
 

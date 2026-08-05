@@ -267,7 +267,11 @@ export const updateBlingProduct = async (produtoId: number, data: { codigo?: str
     const token = await refreshTokenIfNeeded();
     if (!token) throw new Error("Não autorizado. Conecte com o Bling na aba Integrações.");
 
-    const payload: any = {};
+    const payload: any = {
+        tipo: 'P',
+        situacao: 'A',
+        formato: 'S'
+    };
     if (data.nome) payload.nome = data.nome;
     if (data.codigo) payload.codigo = data.codigo;
 
@@ -280,19 +284,34 @@ export const updateBlingProduct = async (produtoId: number, data: { codigo?: str
         body: JSON.stringify(payload)
     });
 
-    if (!res.ok) {
-        const text = await res.text();
-        throw new Error(`Erro ao atualizar produto no Bling (${res.status}): ${text.slice(0, 100)}`);
+    let json: any = null;
+    try {
+        json = await res.json();
+    } catch (e) {
+        // payload was not JSON
     }
 
-    const json = await res.json();
-    if (json.error) throw new Error(json.error.description || "Erro ao atualizar produto no Bling");
+    if (!res.ok || (json && json.error)) {
+        let errorDetails = `Status ${res.status}`;
+        if (json && json.error) {
+            if (json.error.description) {
+                errorDetails = json.error.description;
+            } else if (json.error.message) {
+                errorDetails = json.error.message;
+            }
+            if (Array.isArray(json.error.fields) && json.error.fields.length > 0) {
+                const fieldMsgs = json.error.fields.map((f: any) => f.msg || f.description || JSON.stringify(f)).join("; ");
+                errorDetails += ` (${fieldMsgs})`;
+            }
+        }
+        throw new Error(errorDetails);
+    }
 
     if (data.codigo_fornecedor && data.codigo_fornecedor.trim()) {
         await linkBlingSupplierCode(produtoId, data.codigo_fornecedor);
     }
 
-    return json.data;
+    return json?.data;
 }
 
 export const createBlingProduct = async (data: { codigo: string; nome: string; codigo_fornecedor?: string }) => {
