@@ -241,8 +241,8 @@ export const linkBlingSupplierCode = async (produtoId: number, codigoFornecedor:
             };
             if (existingItem.fornecedor) payload.fornecedor = existingItem.fornecedor;
             if (existingItem.descricao) payload.descricao = existingItem.descricao;
-            if (typeof existingItem.precoCusto === 'number' && existingItem.precoCusto > 0) payload.precoCusto = existingItem.precoCusto;
-            if (typeof existingItem.precoCompra === 'number' && existingItem.precoCompra > 0) payload.precoCompra = existingItem.precoCompra;
+            if (existingItem.precoCusto !== undefined && existingItem.precoCusto !== null && !isNaN(Number(existingItem.precoCusto))) payload.precoCusto = Number(existingItem.precoCusto);
+            if (existingItem.precoCompra !== undefined && existingItem.precoCompra !== null && !isNaN(Number(existingItem.precoCompra))) payload.precoCompra = Number(existingItem.precoCompra);
 
             const putRes = await fetch(`${BLING_API_BASE}/produtos/fornecedores/${existingItem.id}`, {
                 method: 'PUT',
@@ -314,11 +314,11 @@ export const updateBlingProduct = async (produtoId: number, data: { codigo?: str
     else if (existingProduct?.codigo) payload.codigo = existingProduct.codigo;
 
     if (existingProduct) {
-        if (typeof existingProduct.preco === 'number' && existingProduct.preco > 0) {
-            payload.preco = existingProduct.preco;
+        if (existingProduct.preco !== undefined && existingProduct.preco !== null && !isNaN(Number(existingProduct.preco))) {
+            payload.preco = Number(existingProduct.preco);
         }
-        if (typeof existingProduct.precoCusto === 'number' && existingProduct.precoCusto > 0) {
-            payload.precoCusto = existingProduct.precoCusto;
+        if (existingProduct.precoCusto !== undefined && existingProduct.precoCusto !== null && !isNaN(Number(existingProduct.precoCusto))) {
+            payload.precoCusto = Number(existingProduct.precoCusto);
         }
         if (existingProduct.unidade) payload.unidade = existingProduct.unidade;
         if (existingProduct.categoria?.id) payload.categoria = { id: existingProduct.categoria.id };

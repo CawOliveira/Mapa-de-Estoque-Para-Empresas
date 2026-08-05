@@ -155,8 +155,6 @@ const App: React.FC = () => {
       const allInstances = prods.filter(prod => prod.sku_principal === p.sku_principal && !prod.nome.startsWith('[EXCLUÍDO]'));
       let newCount = overrideCount !== undefined && !isNaN(overrideCount) ? overrideCount : (p.ultima_contagem || 0);
 
-      if(!window.confirm(`Deseja atualizar o valor do estoque no Bling e espelhar em todas as posições?\n\nProduto: ${p.nome}\nNova Quantidade: ${newCount}`)) return;
-
       setSyncingItemId(p.id);
       try {
           const { fetchBlingDeposits, postBlingStock } = await import('./services/bling');
@@ -600,7 +598,7 @@ const App: React.FC = () => {
         return {
           ...p,
           sku_principal: match.newSku,
-          codigo_fornecedor: match.oldSku || p.codigo_fornecedor,
+          codigo_fornecedor: p.codigo_fornecedor || match.oldSku || '',
           extras: existingExtras.join(', ')
         };
       }
@@ -666,6 +664,68 @@ const App: React.FC = () => {
       showToast(`⚠️ Atualizados no sistema. Bling retornou erro para ${blingFailCount} item(ns).`);
     } else {
       showToast(`${updates.length} produtos atualizados com novos SKUs padronizados!`);
+    }
+  };
+
+  const handleRestoreProduct = (productId?: string, skuProduto?: string, nomeProduto?: string) => {
+    let product = prods.find(p => p.id === productId);
+    if (!product && skuProduto) {
+      product = prods.find(p => p.sku_principal && p.sku_principal.trim().toLowerCase() === skuProduto.trim().toLowerCase());
+    }
+
+    if (product) {
+      if (!product.nome.startsWith('[EXCLUÍDO]')) {
+        showToast(`O produto "${product.nome}" já está ativo no sistema!`);
+        return;
+      }
+      const cleanName = product.nome.replace(/^\[EXCLUÍDO\]\s*/i, '').trim();
+      const restoredProd: Product = {
+        ...product,
+        nome: cleanName
+      };
+
+      confirmAction(`Deseja restaurar o produto "${cleanName}" para o estoque?`, () => {
+        setProds(prev => prev.map(p => p.id === product!.id ? restoredProd : p));
+        recordMovement({
+          id_produto: product!.id,
+          nome_produto: cleanName,
+          sku_produto: restoredProd.sku_principal,
+          tipo: 'ENTRADA',
+          local_destino: restoredProd.id_rua ? `RUA ${streets.find(s => s.id === restoredProd.id_rua)?.nome} - P${restoredProd.numero}` : 'Sem Posição',
+          detalhes: `Produto restaurado do histórico`
+        });
+        setQueue(prev => [...prev, { type: 'UPDATE_PRODUCT', payload: restoredProd, timestamp: Date.now() }]);
+        showToast(`✅ Produto "${cleanName}" restaurado com sucesso!`);
+      });
+    } else if (skuProduto || nomeProduto) {
+      const cleanName = (nomeProduto || 'Produto Restaurado').replace(/^\[EXCLUÍDO\]\s*/i, '').trim();
+      const restoredProd: Product = {
+        id: productId || `p_${Date.now()}`,
+        sku_principal: skuProduto || 'SKU-RESTAURADO',
+        nome: cleanName,
+        id_rua: null,
+        numero: 0,
+        nivel: 0,
+        lado: '',
+        ultima_contagem: 0,
+        extras: ''
+      };
+
+      confirmAction(`Deseja recriar e restaurar o produto "${cleanName}" para o sistema?`, () => {
+        setProds(prev => [...prev.filter(p => p.id !== restoredProd.id), restoredProd]);
+        recordMovement({
+          id_produto: restoredProd.id,
+          nome_produto: cleanName,
+          sku_produto: restoredProd.sku_principal,
+          tipo: 'ENTRADA',
+          local_destino: 'Sem Posição',
+          detalhes: `Produto recriado e restaurado do histórico`
+        });
+        setQueue(prev => [...prev, { type: 'UPDATE_PRODUCT', payload: restoredProd, timestamp: Date.now() }]);
+        showToast(`✅ Produto "${cleanName}" restaurado com sucesso!`);
+      });
+    } else {
+      showToast('Não foi possível identificar o produto a ser restaurado.');
     }
   };
 
@@ -903,11 +963,46 @@ const App: React.FC = () => {
     }
   }, [queue]);
 
+  const skuConflictMap = useMemo(() => {
+    const map = new Map<string, Product[]>();
+    const activeProds = prods.filter(p => p.sku_principal && !p.nome.startsWith('[EXCLUÍDO]'));
+    
+    for (const p of activeProds) {
+      const key = p.sku_principal.trim().toLowerCase();
+      if (!key) continue;
+      if (!map.has(key)) map.set(key, []);
+      map.get(key)!.push(p);
+    }
+
+    const conflicts = new Map<string, Product[]>();
+    for (const [key, items] of map.entries()) {
+      if (items.length > 1) {
+        const uniqueNames = new Set(items.map(i => i.nome.trim().toLowerCase()));
+        if (uniqueNames.size > 1) {
+          conflicts.set(key, items);
+        }
+      }
+    }
+    return conflicts;
+  }, [prods]);
+
   const filtered = useMemo(() => {
     const t = search.toLowerCase().trim();
+    const isConflictSearch = t === 'conflito' || t === 'duplicado' || t === 'conflito-sku' || t === 'conflitos';
+    const isExcluidoSearch = t === 'excluido' || t === 'excluídos' || t === 'excluidos' || t === 'deletado' || t === 'deletados' || filter === 'excluido';
     
     let result = prods.filter(p => {
-      if (p.nome?.startsWith('[EXCLUÍDO]')) return false;
+      const isDeleted = p.nome?.startsWith('[EXCLUÍDO]');
+      if (isDeleted && !isExcluidoSearch) return false;
+
+      if (isConflictSearch) {
+        return !isDeleted && skuConflictMap.has((p.sku_principal || '').trim().toLowerCase());
+      }
+
+      if (isExcluidoSearch) {
+        if (!isDeleted) return false;
+      }
+
       const extras = (p.extras || "").toLowerCase();
       const codForn = (p.codigo_fornecedor || "").toLowerCase();
       const m = (p.nome || "").toLowerCase().includes(t) || 
@@ -942,7 +1037,7 @@ const App: React.FC = () => {
     }
 
     return [...result].reverse();
-  }, [prods, search, filter, selStreet, selLado]);
+  }, [prods, search, filter, selStreet, selLado, skuConflictMap]);
 
   const historyUsers = useMemo(() => {
     const namesSeen = new Set<string>();
@@ -1238,11 +1333,15 @@ const App: React.FC = () => {
 
   const reportFilteredProds = useMemo(() => {
     const t = search.toLowerCase().trim();
+    const isConflictSearch = t === 'conflito' || t === 'duplicado' || t === 'conflito-sku' || t === 'conflitos';
     const now = Date.now();
     const ONE_DAY = 1000 * 60 * 60 * 24;
 
     let res = prods.filter(p => {
       if (p.nome?.startsWith('[EXCLUÍDO]')) return false;
+      if (isConflictSearch) {
+        return skuConflictMap.has((p.sku_principal || '').trim().toLowerCase());
+      }
       const matchesSearch = (p.nome || "").toLowerCase().includes(t) || 
                             (String(p.sku_principal) || "").toLowerCase().includes(t) ||
                             (p.codigo_fornecedor || "").toLowerCase().includes(t) ||
@@ -1302,7 +1401,7 @@ const App: React.FC = () => {
       // Default name_asc
       return (a.nome || "").localeCompare(b.nome || "");
     });
-  }, [prods, movements, search, filterWithCountOnly, reportInactivityFilter, reportMonthFilter, reportSort, getProductCountTimestamp]);
+  }, [prods, movements, search, filterWithCountOnly, reportInactivityFilter, reportMonthFilter, reportSort, getProductCountTimestamp, skuConflictMap]);
 
   const handleExportReportCSV = () => {
     if (reportFilteredProds.length === 0) {
@@ -1754,7 +1853,7 @@ const App: React.FC = () => {
                      ATUALIZAR DADOS
                   </button>
                </div>
-               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+               <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
                   <div onClick={() => setView('search')} className="card-neo p-6 md:p-8 cursor-pointer hover:border-indigo-400 transition-all">
                      <p className="text-3xl md:text-4xl font-black">{prods.filter(p => !p.nome?.startsWith('[EXCLUÍDO]')).length}</p>
                      <p className="text-[10px] font-bold text-slate-500 uppercase mt-1">Produtos no Banco</p>
@@ -1767,6 +1866,15 @@ const App: React.FC = () => {
                      <p className="text-3xl md:text-4xl font-black text-slate-900">{streets.length}</p>
                      <p className="text-[10px] font-bold text-slate-500 uppercase mt-1">Total de Ruas</p>
                   </div>
+                  {skuConflictMap.size > 0 && (
+                     <div onClick={() => { setSearch('conflito'); setView('search'); setActiveTab('tabela'); }} className="card-neo p-6 md:p-8 bg-rose-50 border-rose-300 cursor-pointer hover:bg-rose-100 transition-all">
+                        <div className="flex items-center justify-between">
+                           <p className="text-3xl md:text-4xl font-black text-rose-700">{skuConflictMap.size}</p>
+                           <Icons.AlertTriangle className="text-rose-600 animate-bounce" size={24} />
+                        </div>
+                        <p className="text-[10px] font-bold text-rose-800 uppercase mt-1">⚠️ SKUs Duplicados (Nomes Dif.)</p>
+                     </div>
+                  )}
                </div>
             </div>
           )}
@@ -1900,16 +2008,36 @@ const App: React.FC = () => {
                               {group.movements.map(m => {
                                   const product = prods.find(p => p.id === m.id_produto);
                                   const sku = product?.sku_principal || m.sku_produto;
+                                  const isExcluded = group.tipo === 'EXCLUÍDO' || (product && product.nome.startsWith('[EXCLUÍDO]'));
+
                                   return (
                                     <div 
                                       key={m.id} 
-                                      className={`flex items-center justify-between ${sku ? 'cursor-pointer hover:bg-indigo-50/50 -mx-2 px-2 py-1 rounded-lg transition-colors group' : ''}`}
-                                      onClick={() => sku && goToProduct(sku)}
+                                      className={`flex items-center justify-between gap-3 ${sku && !isExcluded ? 'cursor-pointer hover:bg-indigo-50/50 -mx-2 px-2 py-1 rounded-lg transition-colors group' : ''}`}
+                                      onClick={() => sku && !isExcluded && goToProduct(sku)}
                                     >
-                                      <span className={`font-bold text-sm text-slate-800 ${sku ? 'group-hover:text-indigo-600' : ''}`}>
-                                        {product?.nome || m.nome_produto || 'Produto Removido'}
-                                        {sku && <span className="ml-2 text-[10px] text-slate-400 font-bold group-hover:text-indigo-400">({formatSKU(sku)})</span>}
-                                      </span>
+                                      <div className="flex-1 min-w-0">
+                                        <span className={`font-bold text-sm text-slate-800 ${sku && !isExcluded ? 'group-hover:text-indigo-600' : ''}`}>
+                                          {product?.nome || m.nome_produto || 'Produto Removido'}
+                                          {sku && <span className="ml-2 text-[10px] text-slate-400 font-bold group-hover:text-indigo-400">({formatSKU(sku)})</span>}
+                                        </span>
+                                      </div>
+
+                                      {isExcluded && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            handleRestoreProduct(m.id_produto, m.sku_produto, m.nome_produto);
+                                          }}
+                                          className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[10px] uppercase rounded-xl shadow-md transition-all flex items-center gap-1.5 shrink-0 active:scale-95"
+                                          title="Restaurar este produto de volta para o sistema"
+                                        >
+                                          <Icons.RotateCcw size={13} strokeWidth={2.5} />
+                                          RESTAURAR PRODUTO
+                                        </button>
+                                      )}
+
                                     {group.tipo === 'CONTAGEM' && (
                                       <div className="flex flex-col items-end gap-0.5">
                                         <span className="text-[10px] font-black bg-amber-100 text-amber-700 px-2 py-0.5 rounded-lg">
@@ -1989,6 +2117,29 @@ const App: React.FC = () => {
 
           {view === 'search' && (
             <div className="space-y-4 md:space-y-6">
+               {skuConflictMap.size > 0 && (
+                 <div className="p-4 bg-rose-50 border-2 border-rose-200 rounded-2xl flex flex-col md:flex-row items-start md:items-center justify-between gap-3 shadow-sm">
+                   <div className="flex items-center gap-3">
+                     <div className="p-2.5 bg-rose-500 text-white rounded-xl shrink-0">
+                       <Icons.AlertTriangle size={22} strokeWidth={2.5} />
+                     </div>
+                     <div>
+                       <h4 className="font-black text-sm text-rose-950 uppercase tracking-tight">
+                         ⚠️ Atenção: {skuConflictMap.size} SKU(s) compartilhado(s) por produtos com nomes diferentes!
+                       </h4>
+                       <p className="text-xs text-rose-800 font-medium">
+                         Existem produtos com o mesmo SKU mas descrições distintas. Isso pode causar sobreposição ao salvar.
+                       </p>
+                     </div>
+                   </div>
+                   <button 
+                     onClick={() => { setSearch('conflito'); setActiveTab('tabela'); }}
+                     className="px-4 py-2 bg-rose-600 text-white text-xs font-black rounded-xl uppercase hover:bg-rose-700 transition-all shrink-0 shadow-sm flex items-center gap-1.5"
+                   >
+                     <Icons.Search size={14} /> Filtrar Conflitos ({skuConflictMap.size})
+                   </button>
+                 </div>
+               )}
                <div className="card-neo p-4 flex flex-col gap-4">
                   <div className="flex items-center gap-2 relative">
                     <input 
@@ -2131,8 +2282,13 @@ const App: React.FC = () => {
                                 
                                 <div className="flex-1">
                                    <h4 className="font-black text-xs md:text-sm uppercase line-clamp-2 h-9 leading-tight mb-2">{p.nome}</h4>
-                                   <div className="flex flex-wrap gap-1">
+                                   <div className="flex flex-wrap gap-1 items-center">
                                       <span className="text-[9px] font-black text-indigo-700 bg-indigo-50 px-2 py-1 rounded border border-indigo-200">{formatSKU(p.sku_principal)}</span>
+                                      {skuConflictMap.has((p.sku_principal || '').trim().toLowerCase()) && (
+                                        <span className="text-[9px] font-black text-rose-700 bg-rose-100 px-2 py-0.5 rounded border border-rose-300 flex items-center gap-1" title="Atenção: Este SKU está sendo usado por outro produto com nome diferente!">
+                                          <Icons.AlertTriangle size={10} className="text-rose-600" /> SKU DUPLICADO
+                                        </span>
+                                      )}
                                       {(p.extras || "").split(',').filter(s => s.trim()).map((v, idx) => (
                                         <span key={idx} className="text-[9px] font-bold text-slate-500 bg-slate-100 px-2 py-1 rounded border border-slate-200">
                                           {v.trim()}
@@ -2174,15 +2330,23 @@ const App: React.FC = () => {
                                    </div>
                                    
                                    <div className="flex flex-wrap gap-2">
-                                      <button onClick={() => { setEditItem(p); setClonedProduct(null); setShowProdModal(true); }} className="btn-action btn-edit flex-[2]">
-                                        <Icons.Pencil size={14} strokeWidth={2.5} /> EDITAR
-                                      </button>
-                                      <button onClick={() => { setEditItem(null); setClonedProduct(p); setShowProdModal(true); }} className="btn-action btn-history flex-[2] bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border-indigo-200">
-                                        <Icons.Copy size={14} strokeWidth={2.5} /> CLONAR P/ NOVA POSIÇÃO
-                                      </button>
-                                      <button onClick={() => setShowHistoryModal(p.id)} className="btn-action btn-history flex-1 bg-slate-100 text-slate-600 hover:bg-slate-200 border-slate-200">
-                                        <Icons.History size={14} strokeWidth={2.5} /> HISTÓRICO
-                                      </button>
+                                      {p.nome.startsWith('[EXCLUÍDO]') ? (
+                                        <button onClick={() => handleRestoreProduct(p.id)} className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs uppercase rounded-xl flex items-center justify-center gap-2 shadow-md transition-all">
+                                          <Icons.RotateCcw size={16} strokeWidth={2.5} /> RESTAURAR PRODUTO
+                                        </button>
+                                      ) : (
+                                        <>
+                                          <button onClick={() => { setEditItem(p); setClonedProduct(null); setShowProdModal(true); }} className="btn-action btn-edit flex-[2]">
+                                            <Icons.Pencil size={14} strokeWidth={2.5} /> EDITAR
+                                          </button>
+                                          <button onClick={() => { setEditItem(null); setClonedProduct(p); setShowProdModal(true); }} className="btn-action btn-history flex-[2] bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border-indigo-200">
+                                            <Icons.Copy size={14} strokeWidth={2.5} /> CLONAR P/ NOVA POSIÇÃO
+                                          </button>
+                                          <button onClick={() => setShowHistoryModal(p.id)} className="btn-action btn-history flex-1 bg-slate-100 text-slate-600 hover:bg-slate-200 border-slate-200">
+                                            <Icons.History size={14} strokeWidth={2.5} /> HISTÓRICO
+                                          </button>
+                                        </>
+                                      )}
                                    </div>
                                 </div>
                               </div>
@@ -2219,8 +2383,13 @@ const App: React.FC = () => {
                             
                             <div className="flex-1">
                                <h4 className="font-black text-xs md:text-sm uppercase line-clamp-2 h-9 leading-tight mb-2">{p.nome}</h4>
-                               <div className="flex flex-wrap gap-1">
+                               <div className="flex flex-wrap gap-1 items-center">
                                   <span className="text-[9px] font-black text-indigo-700 bg-indigo-50 px-2 py-1 rounded border border-indigo-200">{formatSKU(p.sku_principal)}</span>
+                                  {skuConflictMap.has((p.sku_principal || '').trim().toLowerCase()) && (
+                                    <span className="text-[9px] font-black text-rose-700 bg-rose-100 px-2 py-0.5 rounded border border-rose-300 flex items-center gap-1" title="Atenção: Este SKU está sendo usado por outro produto com nome diferente!">
+                                      <Icons.AlertTriangle size={10} className="text-rose-600" /> SKU DUPLICADO
+                                    </span>
+                                  )}
                                   {(p.extras || "").split(',').filter(s => s.trim()).map((v, idx) => (
                                     <span key={idx} className="text-[9px] font-bold text-slate-500 bg-slate-100 px-2 py-1 rounded border border-slate-200">
                                       {v.trim()}
@@ -2264,15 +2433,23 @@ const App: React.FC = () => {
                                </div>
                                
                                <div className="flex flex-wrap gap-2">
-                                  <button onClick={() => { setEditItem(p); setClonedProduct(null); setShowProdModal(true); }} className="btn-action btn-edit flex-[2]">
-                                    <Icons.Pencil size={14} strokeWidth={2.5} /> EDITAR
-                                  </button>
-                                  <button onClick={() => { setEditItem(null); setClonedProduct(p); setShowProdModal(true); }} className="btn-action btn-history flex-[2] bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border-indigo-200">
-                                    <Icons.Copy size={14} strokeWidth={2.5} /> CLONAR P/ NOVA POSIÇÃO
-                                  </button>
-                                  <button onClick={() => setShowHistoryModal(p.id)} className="btn-action btn-history flex-1 bg-slate-100 text-slate-600 hover:bg-slate-200 border-slate-200">
-                                    <Icons.History size={14} strokeWidth={2.5} /> HISTÓRICO
-                                  </button>
+                                  {p.nome.startsWith('[EXCLUÍDO]') ? (
+                                    <button onClick={() => handleRestoreProduct(p.id)} className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs uppercase rounded-xl flex items-center justify-center gap-2 shadow-md transition-all">
+                                      <Icons.RotateCcw size={16} strokeWidth={2.5} /> RESTAURAR PRODUTO
+                                    </button>
+                                  ) : (
+                                    <>
+                                      <button onClick={() => { setEditItem(p); setClonedProduct(null); setShowProdModal(true); }} className="btn-action btn-edit flex-[2]">
+                                        <Icons.Pencil size={14} strokeWidth={2.5} /> EDITAR
+                                      </button>
+                                      <button onClick={() => { setEditItem(null); setClonedProduct(p); setShowProdModal(true); }} className="btn-action btn-history flex-[2] bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border-indigo-200">
+                                        <Icons.Copy size={14} strokeWidth={2.5} /> CLONAR P/ NOVA POSIÇÃO
+                                      </button>
+                                      <button onClick={() => setShowHistoryModal(p.id)} className="btn-action btn-history flex-1 bg-slate-100 text-slate-600 hover:bg-slate-200 border-slate-200">
+                                        <Icons.History size={14} strokeWidth={2.5} /> HISTÓRICO
+                                      </button>
+                                    </>
+                                  )}
                                </div>
                             </div>
                           </div>
@@ -2537,6 +2714,25 @@ const App: React.FC = () => {
                       return;
                     }
 
+                    // Check if another product with a DIFFERENT name already uses this SKU
+                    const conflictingOtherProd = prods.find(prod => 
+                      !prod.nome.startsWith('[EXCLUÍDO]') &&
+                      prod.id !== oldItem?.id &&
+                      prod.sku_principal.trim().toLowerCase() === newSku.toLowerCase() &&
+                      prod.nome.trim().toLowerCase() !== newName.toLowerCase()
+                    );
+
+                    if (conflictingOtherProd) {
+                      const otherRua = streets.find(s => s.id === conflictingOtherProd.id_rua)?.nome || 'Sem Posição';
+                      const confirmSave = window.confirm(
+                        `⚠️ ALERTA DE CONFLITO DE SKU!\n\n` +
+                        `O SKU "${newSku}" já é utilizado por um produto com NOME DIFERENTE:\n` +
+                        `• "${conflictingOtherProd.nome}" (${otherRua}, P${conflictingOtherProd.numero})\n\n` +
+                        `Deseja realmente aplicar o SKU "${newSku}" e unificar o nome de todos os produtos com este SKU para "${newName}"?`
+                      );
+                      if (!confirmSave) return;
+                    }
+
                     const idToSave = editItem ? editItem.id : (clonedProduct ? `p_${Date.now()}_clone` : `p_${Date.now()}`);
                     const newUc = Math.max(0, Number(fd.get('uc') || 0));
                     const rawDateUc = fd.get('data_uc') ? String(fd.get('data_uc')) : '';
@@ -2692,10 +2888,17 @@ const App: React.FC = () => {
 
                     setEditItem(null); setShowProdModal(false); setClonedProduct(null); setRawText("");
                   }} className="space-y-4">
-                     {/* Logic to determine if this is a clone */}
+                     {/* Logic to determine if this is a clone or has SKU conflicts */}
                      {(() => {
-                        const instances = prods.filter(p => !p.nome.startsWith('[EXCLUÍDO]') && p.sku_principal === (editItem?.sku_principal || clonedProduct?.sku_principal || ''));
-                        const sortedInstances = [...instances].sort((a,b) => a.id.localeCompare(b.id));
+                        const currentSkuVal = (editItem?.sku_principal || clonedProduct?.sku_principal || '').trim().toLowerCase();
+                        const currentNameVal = (editItem?.nome || clonedProduct?.nome || '').trim().toLowerCase();
+
+                        const allSameSkuProds = prods.filter(p => !p.nome.startsWith('[EXCLUÍDO]') && currentSkuVal !== '' && p.sku_principal.trim().toLowerCase() === currentSkuVal);
+
+                        const sameNameInstances = allSameSkuProds.filter(p => p.nome.trim().toLowerCase() === currentNameVal);
+                        const diffNameInstances = allSameSkuProds.filter(p => p.nome.trim().toLowerCase() !== currentNameVal && p.id !== (editItem?.id || clonedProduct?.id));
+
+                        const sortedInstances = [...sameNameInstances].sort((a,b) => a.id.localeCompare(b.id));
                         const isClone = (editItem && editItem.id !== sortedInstances[0]?.id) || !!clonedProduct;
                         const itemForDate = editItem || (clonedProduct ? (clonedProduct as Product) : null);
                         const countTs = itemForDate ? getProductCountTimestamp(itemForDate, movements) : null;
@@ -2705,6 +2908,31 @@ const App: React.FC = () => {
                         
                         return (
                           <>
+                             {diffNameInstances.length > 0 && (
+                               <div className="p-4 mb-4 bg-rose-50 border-2 border-rose-300 rounded-2xl space-y-2.5 shadow-sm">
+                                 <div className="flex items-center gap-2 text-rose-800 font-black text-xs uppercase">
+                                   <Icons.AlertTriangle className="text-rose-600 shrink-0 animate-bounce" size={18} />
+                                   <span>⚠️ ATENÇÃO: SKU Duplicado em Produto Diferente!</span>
+                                 </div>
+                                 <p className="text-xs text-rose-900 font-medium">
+                                   O SKU <strong>"{editItem?.sku_principal || clonedProduct?.sku_principal}"</strong> pertence a outro(s) produto(s) com descrição diferente:
+                                 </p>
+                                 <div className="space-y-1.5 bg-white p-2.5 rounded-xl border border-rose-200 text-xs">
+                                   {diffNameInstances.map(other => (
+                                     <div key={other.id} className="flex justify-between items-center text-rose-950 py-1 border-b border-rose-100 last:border-0">
+                                       <span className="font-bold">"{other.nome}"</span>
+                                       <span className="text-[10px] font-bold text-rose-700 bg-rose-100 px-2 py-0.5 rounded-md font-mono">
+                                         {other.id_rua ? `RUA ${streets.find(s => s.id === other.id_rua)?.nome || '?'} - P${other.numero}` : 'Sem Posição'}
+                                       </span>
+                                     </div>
+                                   ))}
+                                 </div>
+                                 <p className="text-[10px] text-rose-800 font-bold uppercase tracking-tight">
+                                   💡 Se estes forem produtos distintos, troque o SKU. Salvar com o mesmo SKU alterará a descrição de todos!
+                                 </p>
+                               </div>
+                             )}
+
                              {isClone && sortedInstances[0] && (
                                <div className="p-4 mb-4 bg-amber-50 border border-amber-200 rounded-xl space-y-2">
                                  <p className="text-[10px] uppercase font-black text-amber-800">⚠️ Posição secundária / Clonada (Campos Globais bloqueados)</p>
@@ -2716,11 +2944,11 @@ const App: React.FC = () => {
                                  </button>
                                </div>
                              )}
-                             {((editItem || clonedProduct) && prods.filter(p => p.sku_principal === (editItem?.sku_principal || clonedProduct?.sku_principal) && p.id !== (editItem?.id || clonedProduct?.id) && !p.nome.startsWith('[EXCLUÍDO]')).length > 0) && (
+                             {((editItem || clonedProduct) && sameNameInstances.filter(p => p.id !== (editItem?.id || clonedProduct?.id)).length > 0) && (
                                <div className="p-4 bg-indigo-50 border border-indigo-200 rounded-xl space-y-2">
                                  <label className="font-bold text-[10px] uppercase text-indigo-800">Outras Posições deste Produto</label>
                                  <div className="flex flex-wrap gap-2">
-                                   {prods.filter(p => p.sku_principal === (editItem?.sku_principal || clonedProduct?.sku_principal) && p.id !== (editItem?.id || clonedProduct?.id) && !p.nome.startsWith('[EXCLUÍDO]')).map(p => (
+                                   {sameNameInstances.filter(p => p.id !== (editItem?.id || clonedProduct?.id)).map(p => (
                                      <button key={p.id} type="button" onClick={() => { 
                                        setEditItem(p); 
                                        setClonedProduct(null);                
@@ -2980,16 +3208,36 @@ const App: React.FC = () => {
                                 {group.movements.map(m => {
                                   const product = prods.find(p => p.id === m.id_produto);
                                   const sku = product?.sku_principal || m.sku_produto;
+                                  const isExcluded = group.tipo === 'EXCLUÍDO' || (product && product.nome.startsWith('[EXCLUÍDO]'));
+
                                   return (
                                     <div 
                                       key={m.id} 
-                                      className={`flex items-center justify-between ${sku ? 'cursor-pointer hover:bg-indigo-50/50 -mx-2 px-2 py-1 rounded-lg transition-colors group' : ''}`}
-                                      onClick={() => sku && goToProduct(sku)}
+                                      className={`flex items-center justify-between gap-3 ${sku && !isExcluded ? 'cursor-pointer hover:bg-indigo-50/50 -mx-2 px-2 py-1 rounded-lg transition-colors group' : ''}`}
+                                      onClick={() => sku && !isExcluded && goToProduct(sku)}
                                     >
-                                      <span className={`font-bold text-sm text-slate-800 ${sku ? 'group-hover:text-indigo-600' : ''}`}>
-                                        {product?.nome || m.nome_produto || 'Produto Removido'}
-                                        {sku && <span className="ml-2 text-[10px] text-slate-400 font-bold group-hover:text-indigo-400">({formatSKU(sku)})</span>}
-                                      </span>
+                                      <div className="flex-1 min-w-0">
+                                        <span className={`font-bold text-sm text-slate-800 ${sku && !isExcluded ? 'group-hover:text-indigo-600' : ''}`}>
+                                          {product?.nome || m.nome_produto || 'Produto Removido'}
+                                          {sku && <span className="ml-2 text-[10px] text-slate-400 font-bold group-hover:text-indigo-400">({formatSKU(sku)})</span>}
+                                        </span>
+                                      </div>
+
+                                      {isExcluded && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            handleRestoreProduct(m.id_produto, m.sku_produto, m.nome_produto);
+                                          }}
+                                          className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[10px] uppercase rounded-xl shadow-md transition-all flex items-center gap-1.5 shrink-0 active:scale-95"
+                                          title="Restaurar este produto de volta para o sistema"
+                                        >
+                                          <Icons.RotateCcw size={13} strokeWidth={2.5} />
+                                          RESTAURAR
+                                        </button>
+                                      )}
+
                                       {group.tipo === 'CONTAGEM' && (
                                         <div className="flex flex-col items-end gap-0.5">
                                           <span className="text-[10px] font-black bg-amber-100 text-amber-700 px-2 py-0.5 rounded-lg">
@@ -3711,7 +3959,16 @@ const App: React.FC = () => {
                           const oldSku = p.codigo_fornecedor || p.extras || '';
                           return (
                             <tr key={p.id} className="border-b border-slate-100 last:border-0 hover:bg-slate-50 transition-colors print:border-b print:border-slate-300 print:break-inside-avoid">
-                              <td className="py-3 px-4 font-black text-sm text-slate-800">{p.sku_principal}</td>
+                              <td className="py-3 px-4">
+                                <div className="flex flex-col gap-1">
+                                  <span className="font-black text-sm text-slate-800">{p.sku_principal}</span>
+                                  {skuConflictMap.has((p.sku_principal || '').trim().toLowerCase()) && (
+                                    <span className="text-[9px] font-black text-rose-700 bg-rose-100 border border-rose-300 px-2 py-0.5 rounded-md w-fit flex items-center gap-1">
+                                      <Icons.AlertTriangle size={10} className="text-rose-600" /> SKU Duplicado (Nome Dif.)
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
                               <td className="py-3 px-4 font-mono font-bold text-xs">
                                 {oldSku ? (
                                   <span className="bg-amber-50 text-amber-800 border border-amber-200/80 px-2 py-1 rounded-md inline-block">
