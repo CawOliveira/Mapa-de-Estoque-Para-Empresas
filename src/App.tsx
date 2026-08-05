@@ -825,9 +825,10 @@ const App: React.FC = () => {
              setBlingClientSecret(config.client_secret || '');
           }
       } catch(e) { } // Ignore if not created yet
-    } catch (e) { 
+    } catch (e: any) { 
       console.error("Erro load:", e);
-      showToast("Erro ao carregar dados do servidor");
+      const msg = e?.message || (typeof e === 'string' ? e : JSON.stringify(e));
+      showToast(`Erro ao carregar dados do servidor: ${msg}`);
     }
     setLoading(false);
   };
@@ -2507,12 +2508,18 @@ const App: React.FC = () => {
                     const fd = new FormData(e.currentTarget);
                     const oldItem = editItem;
                     
-                    const newSku = String(fd.get('s')).trim();
-                    const newName = String(fd.get('n')).trim();
-                    const targetRua = fd.get('r') ? String(fd.get('r')) : null;
-                    const targetNum = fd.get('r') ? Math.max(1, Number(fd.get('num'))) : 0;
-                    const targetNiv = fd.get('r') ? Math.max(0, Number(fd.get('niv'))) : 0;
-                    const targetLado = fd.get('r') ? String(fd.get('lado') || 'A') : '';
+                    const newSku = String(fd.get('s') || '').trim();
+                    const newName = String(fd.get('n') || '').trim();
+                    const rawCodForn = fd.get('cod_forn');
+                    const newCodForn = rawCodForn !== null ? String(rawCodForn).trim() : (editItem?.codigo_fornecedor || '');
+                    const newVinc = String(fd.get('vinc') || '').trim();
+                    const newImg = String(fd.get('img') || '').trim();
+
+                    const rawRua = fd.get('r');
+                    const targetRua = rawRua && String(rawRua).trim() !== '' ? String(rawRua).trim() : null;
+                    const targetNum = targetRua ? Math.max(1, Number(fd.get('num') || 1)) : 0;
+                    const targetNiv = targetRua ? Math.max(0, Number(fd.get('niv') || 0)) : 0;
+                    const targetLado = targetRua ? String(fd.get('lado') || 'A') : '';
                     
                     // Check if the EXACT SAME product is already in the EXACT SAME position
                     const exactDuplicate = prods.find(prod => 
@@ -2552,53 +2559,62 @@ const App: React.FC = () => {
                       id: idToSave,
                       nome: newName, 
                       sku_principal: newSku,
-                      codigo_fornecedor: String(fd.get('cod_forn') || editItem?.codigo_fornecedor || ''),
-                      extras: String(fd.get('vinc') || ''),
+                      codigo_fornecedor: newCodForn,
+                      extras: newVinc,
                       id_rua: targetRua, 
                       numero: targetNum,
                       nivel: targetNiv, 
                       lado: targetLado,
-                      image_url: String(fd.get('img')),
+                      image_url: newImg,
                       ultima_contagem: newUc,
                       data_ultima_contagem: parsedCountDate,
                       id_bling: editItem?.id_bling || clonedProduct?.id_bling,
                       estoque_bling: editItem?.estoque_bling || clonedProduct?.estoque_bling
                     };
 
-                    const instancesToUpdate = prods.filter(prod => prod.sku_principal === newSku && prod.id !== idToSave && !prod.nome.startsWith('[EXCLUÍDO]'));
-                    
-                    const updatedInstances = instancesToUpdate.map(inst => ({
-                        ...inst,
-                        nome: newName,
-                        codigo_fornecedor: p.codigo_fornecedor,
-                        extras: p.extras,
-                        image_url: p.image_url,
-                        ultima_contagem: newUc,
-                        data_ultima_contagem: parsedCountDate,
-                        id_bling: p.id_bling,
-                        estoque_bling: p.estoque_bling
-                    }));
+                    const oldSku = oldItem?.sku_principal;
 
                     setProds(prev => {
-                       const withoutCurrent = prev.filter(x => x.id !== p.id && x.sku_principal !== newSku);
-                       const existingOfSameSku = prev.filter(x => x.sku_principal === newSku && x.id !== p.id && !x.nome.startsWith('[EXCLUÍDO]'));
-                       const updatedExisting = existingOfSameSku.map(inst => ({
-                            ...inst,
+                      return prev.map(item => {
+                        if (item.id === p.id) {
+                          return p;
+                        }
+                        if (!item.nome.startsWith('[EXCLUÍDO]') && ((oldSku && item.sku_principal === oldSku) || item.sku_principal === newSku)) {
+                          return {
+                            ...item,
                             nome: newName,
-                            codigo_fornecedor: p.codigo_fornecedor,
-                            extras: p.extras,
-                            image_url: p.image_url,
+                            sku_principal: newSku,
+                            codigo_fornecedor: newCodForn,
+                            extras: newVinc,
+                            image_url: newImg,
                             ultima_contagem: newUc,
                             data_ultima_contagem: parsedCountDate,
                             id_bling: p.id_bling,
                             estoque_bling: p.estoque_bling
-                       }));
-                       return [p, ...updatedExisting, ...withoutCurrent];
+                          };
+                        }
+                        return item;
+                      });
                     });
-                    
+
+                    const sisterInstancesToUpdate = prods.filter(item => 
+                      item.id !== p.id && 
+                      !item.nome.startsWith('[EXCLUÍDO]') && 
+                      ((oldSku && item.sku_principal === oldSku) || item.sku_principal === newSku)
+                    ).map(item => ({
+                      ...item,
+                      nome: newName,
+                      sku_principal: newSku,
+                      codigo_fornecedor: newCodForn,
+                      extras: newVinc,
+                      image_url: newImg,
+                      id_bling: p.id_bling,
+                      estoque_bling: p.estoque_bling
+                    }));
+
                     const newQueueItems = [{ type: 'UPDATE_PRODUCT', id: p.id, payload: p, timestamp: Date.now() }];
-                    for (const inst of updatedInstances) {
-                        newQueueItems.push({ type: 'UPDATE_PRODUCT', id: inst.id, payload: inst, timestamp: Date.now() });
+                    for (const inst of sisterInstancesToUpdate) {
+                      newQueueItems.push({ type: 'UPDATE_PRODUCT', id: inst.id, payload: inst, timestamp: Date.now() });
                     }
                     setQueue(prev => [...prev, ...newQueueItems]);
 
@@ -2670,15 +2686,16 @@ const App: React.FC = () => {
                           showToast(`⚠️ Salvo localmente. Bling: ${err.message || 'Erro de sincronização'}`);
                         });
                       }).catch(err => console.error(err));
+                    } else {
+                      showToast(editItem ? '✅ Produto atualizado com sucesso!' : '✅ Produto cadastrado com sucesso!');
                     }
 
                     setEditItem(null); setShowProdModal(false); setClonedProduct(null); setRawText("");
-                    showToast(editItem ? 'Produto atualizado' : 'Produto cadastrado');
                   }} className="space-y-4">
                      {/* Logic to determine if this is a clone */}
                      {(() => {
                         const instances = prods.filter(p => !p.nome.startsWith('[EXCLUÍDO]') && p.sku_principal === (editItem?.sku_principal || clonedProduct?.sku_principal || ''));
-                        const sortedInstances = [...instances].sort((a,b) => a.id.localeCompare(b.id));                
+                        const sortedInstances = [...instances].sort((a,b) => a.id.localeCompare(b.id));
                         const isClone = (editItem && editItem.id !== sortedInstances[0]?.id) || !!clonedProduct;
                         const itemForDate = editItem || (clonedProduct ? (clonedProduct as Product) : null);
                         const countTs = itemForDate ? getProductCountTimestamp(itemForDate, movements) : null;
@@ -2690,7 +2707,7 @@ const App: React.FC = () => {
                           <>
                              {isClone && sortedInstances[0] && (
                                <div className="p-4 mb-4 bg-amber-50 border border-amber-200 rounded-xl space-y-2">
-                                 <p className="text-[10px] uppercase font-black text-amber-800">⚠️ Este é um produto clonado.</p>
+                                 <p className="text-[10px] uppercase font-black text-amber-800">⚠️ Posição secundária / Clonada (Campos Globais bloqueados)</p>
                                  <button type="button" onClick={() => { 
                                      setEditItem(sortedInstances[0]);
                                      setClonedProduct(null);
@@ -2701,7 +2718,7 @@ const App: React.FC = () => {
                              )}
                              {((editItem || clonedProduct) && prods.filter(p => p.sku_principal === (editItem?.sku_principal || clonedProduct?.sku_principal) && p.id !== (editItem?.id || clonedProduct?.id) && !p.nome.startsWith('[EXCLUÍDO]')).length > 0) && (
                                <div className="p-4 bg-indigo-50 border border-indigo-200 rounded-xl space-y-2">
-                                 <label className="font-bold text-[10px] uppercase text-indigo-800">Produtos Vinculados</label>
+                                 <label className="font-bold text-[10px] uppercase text-indigo-800">Outras Posições deste Produto</label>
                                  <div className="flex flex-wrap gap-2">
                                    {prods.filter(p => p.sku_principal === (editItem?.sku_principal || clonedProduct?.sku_principal) && p.id !== (editItem?.id || clonedProduct?.id) && !p.nome.startsWith('[EXCLUÍDO]')).map(p => (
                                      <button key={p.id} type="button" onClick={() => { 
@@ -2716,24 +2733,24 @@ const App: React.FC = () => {
                              )}
                              <div className="space-y-1">
                                <label className="font-bold text-[10px] uppercase ml-1">Descrição</label>
-                               <input ref={nomeRef} name="n" defaultValue={editItem?.nome || clonedProduct?.nome} readOnly={isClone} placeholder="Ex: Torneira Lavatório" required className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500' : ''}`} />
+                               <input ref={nomeRef} name="n" defaultValue={editItem?.nome || clonedProduct?.nome} readOnly={isClone} placeholder="Ex: Torneira Lavatório" required className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
                              </div>
                              <div className="space-y-1">
                                <label className="font-bold text-[10px] uppercase ml-1">Outros SKUs Vinculados (Separados por vírgula)</label>
-                               <input ref={extrasRef} name="vinc" defaultValue={editItem?.extras || clonedProduct?.extras} readOnly={isClone} placeholder="Ex: SKU1, SKU2, SKU3" className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500' : ''}`} />
+                               <input ref={extrasRef} name="vinc" defaultValue={editItem?.extras || clonedProduct?.extras} readOnly={isClone} placeholder="Ex: SKU1, SKU2, SKU3" className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
                               </div>
                               <div className="space-y-1">
                                 <label className="font-bold text-[10px] uppercase ml-1">Código do Fornecedor (SKU Antigo)</label>
-                                <input ref={codigoFornecedorRef} name="cod_forn" defaultValue={editItem?.codigo_fornecedor || clonedProduct?.codigo_fornecedor || ''} readOnly={isClone} placeholder="Ex: FORN-1234" className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500' : ''}`} />
+                                <input ref={codigoFornecedorRef} name="cod_forn" defaultValue={editItem?.codigo_fornecedor || clonedProduct?.codigo_fornecedor || ''} readOnly={isClone} placeholder="Ex: FORN-1234" className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
                              </div>
                              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                                 <div className="space-y-1">
                                   <div className="flex justify-between items-center"><label className="font-bold text-[10px] uppercase ml-1">Código SKU</label>{!isClone && (<button type="button" onClick={handleGenerateSingleSkuInForm} disabled={generatingSkuInForm} className="text-[10px] font-black uppercase text-indigo-600 hover:text-indigo-800 flex items-center gap-1 bg-indigo-50 px-2 py-0.5 rounded-lg border border-indigo-200 transition-all hover:bg-indigo-100">{generatingSkuInForm ? (<><Icons.RefreshCw className="animate-spin" size={12} /> Gerando...</>) : (<><Icons.Sparkles size={12} className="text-indigo-500" /> Gerar SKU (IA)</>)}</button>)}</div>
-                                  <input ref={skuRef} name="s" defaultValue={editItem?.sku_principal || clonedProduct?.sku_principal} readOnly={isClone} placeholder="Código" required className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500' : ''}`} />
+                                  <input ref={skuRef} name="s" defaultValue={editItem?.sku_principal || clonedProduct?.sku_principal} readOnly={isClone} placeholder="Código" required className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
                                 </div>
                                 <div className="space-y-1">
                                   <label className="font-bold text-[10px] uppercase ml-1">Link da Imagem</label>
-                                  <input name="img" defaultValue={editItem?.image_url || clonedProduct?.image_url} readOnly={isClone} placeholder="https://..." className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500' : ''}`} />
+                                  <input name="img" defaultValue={editItem?.image_url || clonedProduct?.image_url} readOnly={isClone} placeholder="https://..." className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
                                 </div>
                                 <div className="space-y-1">
                                   <label className="font-bold text-[10px] uppercase ml-1">Última Contagem (Qtd)</label>

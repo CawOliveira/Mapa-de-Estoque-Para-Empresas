@@ -241,8 +241,8 @@ export const linkBlingSupplierCode = async (produtoId: number, codigoFornecedor:
             };
             if (existingItem.fornecedor) payload.fornecedor = existingItem.fornecedor;
             if (existingItem.descricao) payload.descricao = existingItem.descricao;
-            if (existingItem.precoCusto) payload.precoCusto = existingItem.precoCusto;
-            if (existingItem.precoCompra) payload.precoCompra = existingItem.precoCompra;
+            if (typeof existingItem.precoCusto === 'number' && existingItem.precoCusto > 0) payload.precoCusto = existingItem.precoCusto;
+            if (typeof existingItem.precoCompra === 'number' && existingItem.precoCompra > 0) payload.precoCompra = existingItem.precoCompra;
 
             const putRes = await fetch(`${BLING_API_BASE}/produtos/fornecedores/${existingItem.id}`, {
                 method: 'PUT',
@@ -287,13 +287,42 @@ export const updateBlingProduct = async (produtoId: number, data: { codigo?: str
     const token = await refreshTokenIfNeeded();
     if (!token) throw new Error("Não autorizado. Conecte com o Bling na aba Integrações.");
 
+    // Buscar dados atuais do produto no Bling para preservar preço, unidade, custo, categoria, etc.
+    let existingProduct: any = null;
+    try {
+        const getRes = await fetch(`${BLING_API_BASE}/produtos/${produtoId}`, {
+            headers: { 'Authorization': `Bearer ${token}` }
+        });
+        if (getRes.ok) {
+            const getJson = await getRes.json();
+            existingProduct = getJson?.data || null;
+        }
+    } catch (e) {
+        console.warn("Não foi possível carregar dados prévios do produto no Bling:", e);
+    }
+
     const payload: any = {
-        tipo: 'P',
-        situacao: 'A',
-        formato: 'S'
+        tipo: existingProduct?.tipo || 'P',
+        situacao: existingProduct?.situacao || 'A',
+        formato: existingProduct?.formato || 'S'
     };
+
     if (data.nome) payload.nome = data.nome;
+    else if (existingProduct?.nome) payload.nome = existingProduct.nome;
+
     if (data.codigo) payload.codigo = data.codigo;
+    else if (existingProduct?.codigo) payload.codigo = existingProduct.codigo;
+
+    if (existingProduct) {
+        if (typeof existingProduct.preco === 'number' && existingProduct.preco > 0) {
+            payload.preco = existingProduct.preco;
+        }
+        if (typeof existingProduct.precoCusto === 'number' && existingProduct.precoCusto > 0) {
+            payload.precoCusto = existingProduct.precoCusto;
+        }
+        if (existingProduct.unidade) payload.unidade = existingProduct.unidade;
+        if (existingProduct.categoria?.id) payload.categoria = { id: existingProduct.categoria.id };
+    }
 
     const res = await fetch(`${BLING_API_BASE}/produtos/${produtoId}`, {
         method: 'PUT',
