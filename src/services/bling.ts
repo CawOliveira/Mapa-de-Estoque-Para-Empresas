@@ -223,40 +223,60 @@ export const linkBlingSupplierCode = async (produtoId: number, codigoFornecedor:
             headers: { 'Authorization': `Bearer ${token}` }
         });
 
-        let existingId: number | null = null;
+        let existingItem: any = null;
         if (getRes.ok) {
             const getJson = await getRes.json();
             const items = getJson.data || [];
             if (items && items.length > 0) {
-                existingId = items[0].id;
+                existingItem = items[0];
             }
         }
 
-        if (existingId) {
-            await fetch(`${BLING_API_BASE}/produtos/fornecedores/${existingId}`, {
+        if (existingItem && existingItem.id) {
+            const payload: any = {
+                id: existingItem.id,
+                codigo: cod,
+                padrao: true,
+                produto: { id: produtoId }
+            };
+            if (existingItem.fornecedor) payload.fornecedor = existingItem.fornecedor;
+            if (existingItem.descricao) payload.descricao = existingItem.descricao;
+            if (existingItem.precoCusto) payload.precoCusto = existingItem.precoCusto;
+            if (existingItem.precoCompra) payload.precoCompra = existingItem.precoCompra;
+
+            const putRes = await fetch(`${BLING_API_BASE}/produtos/fornecedores/${existingItem.id}`, {
                 method: 'PUT',
                 headers: {
                     'Authorization': `Bearer ${token}`,
                     'Content-Type': 'application/json'
                 },
-                body: JSON.stringify({
-                    codigoItem: cod,
-                    padrao: true
-                })
+                body: JSON.stringify(payload)
             });
+
+            if (!putRes.ok) {
+                const putErrText = await putRes.text();
+                console.warn(`Erro PUT fornecedor Bling (${putRes.status}):`, putErrText);
+            }
         } else {
-            await fetch(`${BLING_API_BASE}/produtos/fornecedores`, {
+            const payload: any = {
+                produto: { id: produtoId },
+                codigo: cod,
+                padrao: true
+            };
+
+            const postRes = await fetch(`${BLING_API_BASE}/produtos/fornecedores`, {
                 method: 'POST',
                 headers: {
                     'Authorization': `Bearer ${token}`,
                     'Content-Type': 'application/json'
                 },
-                body: JSON.stringify({
-                    produto: { id: produtoId },
-                    codigoItem: cod,
-                    padrao: true
-                })
+                body: JSON.stringify(payload)
             });
+
+            if (!postRes.ok) {
+                const postErrText = await postRes.text();
+                console.warn(`Erro POST fornecedor Bling (${postRes.status}):`, postErrText);
+            }
         }
     } catch (err) {
         console.warn("Aviso ao vincular código do fornecedor no Bling:", err);

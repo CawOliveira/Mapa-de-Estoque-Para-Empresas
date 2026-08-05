@@ -309,7 +309,7 @@ const App: React.FC = () => {
           await updateBlingProduct(Number(p.id_bling), {
             codigo: p.sku_principal,
             nome: p.nome,
-            codigo_fornecedor: p.codigo_fornecedor
+            codigo_fornecedor: p.codigo_fornecedor || p.extras || ''
           });
           success++;
         } catch (err: any) {
