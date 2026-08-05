@@ -212,3 +212,67 @@ export const postBlingStock = async (produtoId: number, depositoId: number, quan
 
     return json.data;
 }
+
+export const updateBlingProduct = async (produtoId: number, data: { codigo?: string; nome?: string; codigo_fornecedor?: string }) => {
+    const token = await refreshTokenIfNeeded();
+    if (!token) throw new Error("Não autorizado. Conecte com o Bling na aba Integrações.");
+
+    const payload: any = {};
+    if (data.nome) payload.nome = data.nome;
+    if (data.codigo) payload.codigo = data.codigo;
+    if (data.codigo_fornecedor) payload.codigoItemFornecedor = data.codigo_fornecedor;
+
+    const res = await fetch(`${BLING_API_BASE}/produtos/${produtoId}`, {
+        method: 'PUT',
+        headers: {
+            'Authorization': `Bearer ${token}`,
+            'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(payload)
+    });
+
+    if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`Erro ao atualizar produto no Bling (${res.status}): ${text.slice(0, 100)}`);
+    }
+
+    const json = await res.json();
+    if (json.error) throw new Error(json.error.description || "Erro ao atualizar produto no Bling");
+
+    return json.data;
+}
+
+export const createBlingProduct = async (data: { codigo: string; nome: string; codigo_fornecedor?: string }) => {
+    const token = await refreshTokenIfNeeded();
+    if (!token) throw new Error("Não autorizado. Conecte com o Bling na aba Integrações.");
+
+    const payload: any = {
+        nome: data.nome,
+        codigo: data.codigo,
+        tipo: 'P',
+        situacao: 'A',
+        formato: 'S'
+    };
+    if (data.codigo_fornecedor) {
+        payload.codigoItemFornecedor = data.codigo_fornecedor;
+    }
+
+    const res = await fetch(`${BLING_API_BASE}/produtos`, {
+        method: 'POST',
+        headers: {
+            'Authorization': `Bearer ${token}`,
+            'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(payload)
+    });
+
+    if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`Erro ao criar produto no Bling (${res.status}): ${text.slice(0, 100)}`);
+    }
+
+    const json = await res.json();
+    if (json.error) throw new Error(json.error.description || "Erro ao criar produto no Bling");
+
+    return json.data;
+}

@@ -13,6 +13,8 @@ import {
   DragStartEvent
 } from '@dnd-kit/core';
 import { analyzeProductImage } from './services/gemini';
+import { generateStandardizedSKU } from './services/skuGenerator';
+import { SkuGeneratorModal } from './components/SkuGeneratorModal';
 import { supabase, isSupabaseConfigured } from './lib/supabase';
 import { exchangeCode, fetchBlingProducts } from './services/bling';
 import { Product, Street, QueueItem, Movement, User } from './types';
@@ -170,56 +172,72 @@ const App: React.FC = () => {
           if (!deposito) {
               deposito = depositos.find((d: any) => {
                   const desc = normalizeStr(String(d.descricao || ''));
-                  return desc.includes("marcilio") || (desc.includes("rbv") && desc.includes("oliveira"));
+                  return desc.includes("marcilio") || (desc.includes("rbv") && desc.includes("oliveira")) || desc.includes("rbv marcilio");
               });
-          }
-          if (!deposito) {
-              deposito = depositos.find((d: any) => {
-                  const desc = normalizeStr(String(d.descricao || ''));
-                  return desc.includes("devolucao") || (desc.includes("retiradas") && desc.includes("full"));
-              });
-          }
-          if (!deposito) {
-              deposito = depositos.find((d: any) => normalizeStr(String(d.descricao || '')).includes("matriz"));
           }
 
           if (deposito) {
               targetDepositoId = deposito.id;
-          } else if (depositos.length > 0) {
-              targetDepositoId = depositos[0].id;
-          } else {
-              throw new Error("Nenhum depósito retornado pelo Bling.");
-          }
-          
-          const obs = `substituido via app mapa estoque quantidade anterior ao balanço ${p.estoque_bling || 0} quantidade do balanço ${newCount}`;
-          
-          await postBlingStock(Number(p.id_bling), targetDepositoId, newCount, obs);
-          
-          // Update the `estoque_bling`, `ultima_contagem` and `data_ultima_contagem` of all instances of this product!
-          const payload = { estoque_bling: newCount, ultima_contagem: newCount, data_ultima_contagem: Date.now() };
-          
-          for (const instance of allInstances) {
-             await supabase.from('produtos').update(payload).eq('id', instance.id);
-          }
-          
-          setProds(prev => prev.map(x => {
-             if (x.sku_principal === p.sku_principal) {
-                 return { ...x, ...payload };
-             }
-             return x;
-          }));
-          
-          if (editItem && editItem.sku_principal === p.sku_principal) {
-              setEditItem(prev => {
-                  if(!prev) return prev;
-                  return { ...prev, ...payload };
-              });
-          }
-          
-          const ucInput = document.querySelector('input[name="uc"]') as HTMLInputElement;
-          if (ucInput) ucInput.value = String(newCount);
+              const obs = `substituido via app mapa estoque | SKU: ${p.sku_principal} | Cod. Fornecedor: ${p.codigo_fornecedor || 'N/A'} | Qtd anterior: ${p.estoque_bling || 0} | Qtd balanço: ${newCount}`;
+              
+              await postBlingStock(Number(p.id_bling), targetDepositoId, newCount, obs);
 
-          showToast("Balanço enviado para o Bling e espelhado localmente!");
+              const payload = { estoque_bling: newCount, ultima_contagem: newCount, data_ultima_contagem: Date.now() };
+              
+              for (const instance of allInstances) {
+                 await supabase.from('produtos').update(payload).eq('id', instance.id);
+              }
+              
+              setProds(prev => prev.map(x => {
+                 if (x.sku_principal === p.sku_principal) {
+                     return { ...x, ...payload };
+                 }
+                 return x;
+              }));
+              
+              if (editItem && editItem.sku_principal === p.sku_principal) {
+                  setEditItem(prev => {
+                      if(!prev) return prev;
+                      return { ...prev, ...payload };
+                  });
+              }
+              
+              const ucInput = document.querySelector('input[name="uc"]') as HTMLInputElement;
+              if (ucInput) ucInput.value = String(newCount);
+
+              showToast(`Balanço enviado para o Bling (${deposito.descricao}) e espelhado localmente!`);
+          } else {
+              // Deposit not found: save count locally ONLY (do NOT send to Matriz or Devolução)
+              const payload = { ultima_contagem: newCount, data_ultima_contagem: Date.now() };
+
+              for (const instance of allInstances) {
+                 await supabase.from('produtos').update(payload).eq('id', instance.id);
+              }
+
+              setProds(prev => prev.map(x => {
+                 if (x.sku_principal === p.sku_principal) {
+                     return { ...x, ...payload };
+                 }
+                 return x;
+              }));
+
+              if (editItem && editItem.sku_principal === p.sku_principal) {
+                  setEditItem(prev => {
+                      if(!prev) return prev;
+                      return { ...prev, ...payload };
+                  });
+              }
+
+              recordMovement({
+                id_produto: p.id,
+                nome_produto: p.nome,
+                sku_produto: p.sku_principal,
+                tipo: 'CONTAGEM',
+                detalhes: `⚠️ [Pendente de Atualização no Bling] Contagem de ${newCount} salva apenas localmente. Depósito RBV Marcilio não encontrado no Bling. SKU Antigo (Fornecedor): ${p.codigo_fornecedor || 'N/A'}`
+              });
+
+              showToast(`⚠️ Depósito 'RBV Marcilio' não encontrado no Bling. A contagem (${newCount}) foi salva apenas LOCALMENTE no sistema (Pendente de sincronização com Bling).`);
+          }
       } catch(err: any) {
           showToast("Erro ao enviar: " + err.message);
       } finally {
@@ -424,12 +442,16 @@ const App: React.FC = () => {
   const [expandedStreet, setExpandedStreet] = useState<string | null>(null);
   const [mapSidebarPosition, setMapSidebarPosition] = useState<{streetId: string, streetName: string, numero: number} | null>(null);
 
+  const [showSkuGeneratorModal, setShowSkuGeneratorModal] = useState(false);
+  const [generatingSkuInForm, setGeneratingSkuInForm] = useState(false);
+
   const menuItems = useMemo(() => {
     const items = [
       { id: 'search', label: 'Estoque', icon: 'Package' },
       { id: 'warehouse_map', label: 'Mapa', icon: 'Layout' },
       { id: 'view_streets', label: 'Ruas', icon: 'Map' },
       { id: 'reg_prod', label: 'Novo', icon: 'PlusCircle' },
+      { id: 'sku_generator', label: 'Gerador SKU', icon: 'Sparkles' },
       { id: 'dashboard', label: 'Início', icon: 'LayoutDashboard' },
       { id: 'history', label: 'Histórico', icon: 'History' },
       { id: 'report', label: 'Relatório', icon: 'FileText' },
@@ -453,6 +475,92 @@ const App: React.FC = () => {
   const nomeRef = useRef<HTMLInputElement>(null);
   const skuRef = useRef<HTMLInputElement>(null);
   const extrasRef = useRef<HTMLInputElement>(null);
+  const codigoFornecedorRef = useRef<HTMLInputElement>(null);
+
+  const handleGenerateSingleSkuInForm = async () => {
+    const currentName = nomeRef.current?.value || '';
+    const currentSku = skuRef.current?.value || editItem?.sku_principal || clonedProduct?.sku_principal || '';
+    if (!currentName.trim()) {
+      showToast("Preencha a Descrição do produto primeiro para gerar o SKU!");
+      return;
+    }
+    
+    setGeneratingSkuInForm(true);
+    try {
+      const newSku = await generateStandardizedSKU(currentName);
+      
+      // Transform old SKU into supplier code / extras
+      if (currentSku && currentSku !== newSku) {
+        if (codigoFornecedorRef.current) {
+          codigoFornecedorRef.current.value = currentSku;
+        }
+        if (extrasRef.current) {
+          const existingExtras = extrasRef.current.value ? extrasRef.current.value.split(',').map(s => s.trim()).filter(Boolean) : [];
+          if (!existingExtras.includes(currentSku)) {
+            existingExtras.unshift(currentSku);
+            extrasRef.current.value = existingExtras.join(', ');
+          }
+        }
+        showToast(`SKU antigo ("${currentSku}") salvo como Código do Fornecedor / Vínculo!`);
+      }
+
+      if (skuRef.current) {
+        skuRef.current.value = newSku;
+      }
+      showToast(`Novo SKU gerado: ${newSku}`);
+    } catch (err: any) {
+      showToast("Erro ao gerar SKU: " + (err?.message || err));
+    } finally {
+      setGeneratingSkuInForm(false);
+    }
+  };
+
+  const handleApplyBulkSKUs = async (updates: { id: string; oldSku: string; newSku: string }[]) => {
+    if (updates.length === 0) return;
+
+    const newProds = prods.map(p => {
+      const match = updates.find(u => u.id === p.id);
+      if (match) {
+        const existingExtras = p.extras ? p.extras.split(',').map(s => s.trim()).filter(Boolean) : [];
+        if (match.oldSku && !existingExtras.includes(match.oldSku)) {
+          existingExtras.unshift(match.oldSku);
+        }
+        return {
+          ...p,
+          sku_principal: match.newSku,
+          codigo_fornecedor: match.oldSku || p.codigo_fornecedor,
+          extras: existingExtras.join(', ')
+        };
+      }
+      return p;
+    });
+
+    setProds(newProds);
+
+    const queueUpdates = updates.map(u => {
+      const updatedProd = newProds.find(p => p.id === u.id);
+      return {
+        type: 'UPDATE_PRODUCT',
+        id: u.id,
+        payload: updatedProd,
+        timestamp: Date.now()
+      };
+    });
+    setQueue(prev => [...prev, ...queueUpdates]);
+
+    for (const u of updates) {
+      const prod = newProds.find(p => p.id === u.id);
+      recordMovement({
+        id_produto: u.id,
+        nome_produto: prod?.nome,
+        sku_produto: u.newSku,
+        tipo: 'EDIÇÃO',
+        detalhes: `Padronização de SKU: ${u.oldSku} → ${u.newSku} (SKU antigo mantido como Cod. Fornecedor)`
+      });
+    }
+
+    showToast(`${updates.length} produtos atualizados com novos SKUs padronizados!`);
+  };
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -767,7 +875,11 @@ const App: React.FC = () => {
         (m.local_destino?.toLowerCase()?.includes(searchLower)) ||
         (m.usuario?.toLowerCase()?.includes(searchLower));
       
-      const matchesType = historyType === 'all' || m.tipo === historyType;
+      const matchesType = historyType === 'all' 
+        ? true 
+        : historyType === 'PENDENTE_BLING'
+        ? (m.detalhes || '').toLowerCase().includes('pendente')
+        : m.tipo === historyType;
       const selectedUser = historyUsers.find(u => u.id === historyUser);
       const matchesUser = historyUser === 'all' || 
         m.id_usuario === historyUser || 
@@ -1255,6 +1367,7 @@ const App: React.FC = () => {
               <button key={item.id} onClick={() => { 
                 if (item.id === 'reg_prod') { setShowProdModal(true); setEditItem(null); }
                 else if (item.id === 'reg_street') { setShowStreetModal(true); setEditStreet(null); }
+                else if (item.id === 'sku_generator') { setShowSkuGeneratorModal(true); }
                 else { setView(item.id); setEditItem(null); setEditStreet(null); }
               }} className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-all ${view === item.id ? 'bg-indigo-600 text-white shadow-lg' : 'hover:bg-slate-800'}`}>
                 {Icon && <Icon size={16} color={view === item.id ? "white" : "#64748b"} strokeWidth={2.5} />}
@@ -1556,6 +1669,7 @@ const App: React.FC = () => {
                     className="rounded-xl px-4 py-3 font-bold border-2 text-[10px] uppercase outline-none focus:border-indigo-500"
                   >
                     <option value="all">TODOS OS TIPOS</option>
+                    <option value="PENDENTE_BLING">⚠️ PENDENTES NO BLING</option>
                     <option value="ENTRADA">ENTRADA</option>
                     <option value="EXCLUÍDO">EXCLUÍDO</option>
                     <option value="TRANSFERENCIA">TRANSFERÊNCIA</option>
@@ -2246,6 +2360,7 @@ const App: React.FC = () => {
                       id: idToSave,
                       nome: newName, 
                       sku_principal: newSku,
+                      codigo_fornecedor: String(fd.get('cod_forn') || editItem?.codigo_fornecedor || ''),
                       extras: String(fd.get('vinc') || ''),
                       id_rua: targetRua, 
                       numero: targetNum,
@@ -2386,10 +2501,14 @@ const App: React.FC = () => {
                              <div className="space-y-1">
                                <label className="font-bold text-[10px] uppercase ml-1">Outros SKUs Vinculados (Separados por vírgula)</label>
                                <input ref={extrasRef} name="vinc" defaultValue={editItem?.extras || clonedProduct?.extras} readOnly={isClone} placeholder="Ex: SKU1, SKU2, SKU3" className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500' : ''}`} />
+                              </div>
+                              <div className="space-y-1">
+                                <label className="font-bold text-[10px] uppercase ml-1">Código do Fornecedor (SKU Antigo)</label>
+                                <input ref={codigoFornecedorRef} name="cod_forn" defaultValue={editItem?.codigo_fornecedor || clonedProduct?.codigo_fornecedor || ''} readOnly={isClone} placeholder="Ex: FORN-1234" className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500' : ''}`} />
                              </div>
                              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                                 <div className="space-y-1">
-                                  <label className="font-bold text-[10px] uppercase ml-1">Código SKU</label>
+                                  <div className="flex justify-between items-center"><label className="font-bold text-[10px] uppercase ml-1">Código SKU</label>{!isClone && (<button type="button" onClick={handleGenerateSingleSkuInForm} disabled={generatingSkuInForm} className="text-[10px] font-black uppercase text-indigo-600 hover:text-indigo-800 flex items-center gap-1 bg-indigo-50 px-2 py-0.5 rounded-lg border border-indigo-200 transition-all hover:bg-indigo-100">{generatingSkuInForm ? (<><Icons.RefreshCw className="animate-spin" size={12} /> Gerando...</>) : (<><Icons.Sparkles size={12} className="text-indigo-500" /> Gerar SKU (IA)</>)}</button>)}</div>
                                   <input ref={skuRef} name="s" defaultValue={editItem?.sku_principal || clonedProduct?.sku_principal} readOnly={isClone} placeholder="Código" required className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500' : ''}`} />
                                 </div>
                                 <div className="space-y-1">
@@ -3438,6 +3557,14 @@ const App: React.FC = () => {
                 </div>
               </div>
             </div>
+          )}
+
+          {showSkuGeneratorModal && (
+            <SkuGeneratorModal
+              products={prods}
+              onClose={() => setShowSkuGeneratorModal(false)}
+              onApplySKUs={handleApplyBulkSKUs}
+            />
           )}
 
           {confirmDialog.isOpen && (

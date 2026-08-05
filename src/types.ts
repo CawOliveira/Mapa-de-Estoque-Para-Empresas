@@ -2,6 +2,7 @@ export interface Product {
   id: string;
   nome: string;
   sku_principal: string;
+  codigo_fornecedor?: string;
   extras: string;
   id_rua: string | null;
   numero: number;
