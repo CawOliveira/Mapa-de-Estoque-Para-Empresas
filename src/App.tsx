@@ -2662,7 +2662,7 @@ const App: React.FC = () => {
                         updateBlingProduct(blingId, {
                           codigo: p.sku_principal,
                           nome: p.nome,
-                          codigo_fornecedor: p.codigo_fornecedor
+                          codigo_fornecedor: p.codigo_fornecedor || p.extras || ''
                         }).then(() => {
                           showToast("✅ Produto e SKU sincronizados no Bling!");
                         }).catch(err => {
