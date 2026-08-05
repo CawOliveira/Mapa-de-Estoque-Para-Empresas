@@ -213,6 +213,56 @@ export const postBlingStock = async (produtoId: number, depositoId: number, quan
     return json.data;
 }
 
+export const linkBlingSupplierCode = async (produtoId: number, codigoFornecedor: string) => {
+    const token = await refreshTokenIfNeeded();
+    if (!token || !codigoFornecedor || !codigoFornecedor.trim()) return;
+
+    const cod = codigoFornecedor.trim();
+    try {
+        const getRes = await fetch(`${BLING_API_BASE}/produtos/fornecedores?idProduto=${produtoId}`, {
+            headers: { 'Authorization': `Bearer ${token}` }
+        });
+
+        let existingId: number | null = null;
+        if (getRes.ok) {
+            const getJson = await getRes.json();
+            const items = getJson.data || [];
+            if (items && items.length > 0) {
+                existingId = items[0].id;
+            }
+        }
+
+        if (existingId) {
+            await fetch(`${BLING_API_BASE}/produtos/fornecedores/${existingId}`, {
+                method: 'PUT',
+                headers: {
+                    'Authorization': `Bearer ${token}`,
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    codigoItem: cod,
+                    padrao: true
+                })
+            });
+        } else {
+            await fetch(`${BLING_API_BASE}/produtos/fornecedores`, {
+                method: 'POST',
+                headers: {
+                    'Authorization': `Bearer ${token}`,
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    produto: { id: produtoId },
+                    codigoItem: cod,
+                    padrao: true
+                })
+            });
+        }
+    } catch (err) {
+        console.warn("Aviso ao vincular código do fornecedor no Bling:", err);
+    }
+}
+
 export const updateBlingProduct = async (produtoId: number, data: { codigo?: string; nome?: string; codigo_fornecedor?: string }) => {
     const token = await refreshTokenIfNeeded();
     if (!token) throw new Error("Não autorizado. Conecte com o Bling na aba Integrações.");
@@ -220,10 +270,6 @@ export const updateBlingProduct = async (produtoId: number, data: { codigo?: str
     const payload: any = {};
     if (data.nome) payload.nome = data.nome;
     if (data.codigo) payload.codigo = data.codigo;
-    if (data.codigo_fornecedor) {
-        payload.codigoItemFornecedor = data.codigo_fornecedor;
-        payload.fornecedor = { codigoItem: data.codigo_fornecedor };
-    }
 
     const res = await fetch(`${BLING_API_BASE}/produtos/${produtoId}`, {
         method: 'PUT',
@@ -242,6 +288,10 @@ export const updateBlingProduct = async (produtoId: number, data: { codigo?: str
     const json = await res.json();
     if (json.error) throw new Error(json.error.description || "Erro ao atualizar produto no Bling");
 
+    if (data.codigo_fornecedor && data.codigo_fornecedor.trim()) {
+        await linkBlingSupplierCode(produtoId, data.codigo_fornecedor);
+    }
+
     return json.data;
 }
 
@@ -256,10 +306,6 @@ export const createBlingProduct = async (data: { codigo: string; nome: string; c
         situacao: 'A',
         formato: 'S'
     };
-    if (data.codigo_fornecedor) {
-        payload.codigoItemFornecedor = data.codigo_fornecedor;
-        payload.fornecedor = { codigoItem: data.codigo_fornecedor };
-    }
 
     const res = await fetch(`${BLING_API_BASE}/produtos`, {
         method: 'POST',
@@ -277,6 +323,10 @@ export const createBlingProduct = async (data: { codigo: string; nome: string; c
 
     const json = await res.json();
     if (json.error) throw new Error(json.error.description || "Erro ao criar produto no Bling");
+
+    if (json.data && json.data.id && data.codigo_fornecedor) {
+        await linkBlingSupplierCode(json.data.id, data.codigo_fornecedor);
+    }
 
     return json.data;
 }

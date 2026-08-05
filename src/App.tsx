@@ -2498,6 +2498,7 @@ const App: React.FC = () => {
                     const updatedInstances = instancesToUpdate.map(inst => ({
                         ...inst,
                         nome: newName,
+                        codigo_fornecedor: p.codigo_fornecedor,
                         extras: p.extras,
                         image_url: p.image_url,
                         ultima_contagem: newUc,
@@ -2512,6 +2513,7 @@ const App: React.FC = () => {
                        const updatedExisting = existingOfSameSku.map(inst => ({
                             ...inst,
                             nome: newName,
+                            codigo_fornecedor: p.codigo_fornecedor,
                             extras: p.extras,
                             image_url: p.image_url,
                             ultima_contagem: newUc,
