@@ -23,8 +23,13 @@ export const SkuGeneratorModal: React.FC<SkuGeneratorModalProps> = ({
   // Results map: productId -> { newSku, oldSku, tipo }
   const [generatedResults, setGeneratedResults] = useState<Record<string, { oldSku: string; newSku: string; tipo?: string }>>({});
 
+  // Per-item or global 'isOriginal' selection state
+  const [isOriginalMap, setIsOriginalMap] = useState<Record<string, boolean>>({});
+  const [isGlobalOriginal, setIsGlobalOriginal] = useState(false);
+
   // Sandbox state
   const [sandboxInput, setSandboxInput] = useState('Kit Instalação Vaso Ligação Cromada Metal + Anel + Parafusos');
+  const [sandboxIsOriginal, setSandboxIsOriginal] = useState(false);
   const [sandboxOutput, setSandboxOutput] = useState<{ sku: string; oldSku: string } | null>(null);
   const [sandboxLoading, setSandboxLoading] = useState(false);
 
@@ -63,7 +68,8 @@ export const SkuGeneratorModal: React.FC<SkuGeneratorModalProps> = ({
         toProcess.map(p => ({
           id: p.id,
           nome: p.nome,
-          sku_principal: p.sku_principal
+          sku_principal: p.sku_principal,
+          isOriginal: isOriginalMap[p.id] !== undefined ? isOriginalMap[p.id] : isGlobalOriginal
         }))
       );
 
@@ -86,7 +92,8 @@ export const SkuGeneratorModal: React.FC<SkuGeneratorModalProps> = ({
   const handleGenerateSingle = async (p: Product) => {
     setLoading(true);
     try {
-      const newSku = await generateStandardizedSKU(p.nome);
+      const isOrig = isOriginalMap[p.id] !== undefined ? isOriginalMap[p.id] : isGlobalOriginal;
+      const newSku = await generateStandardizedSKU(p.nome, isOrig);
       setGeneratedResults(prev => ({
         ...prev,
         [p.id]: {
@@ -123,7 +130,7 @@ export const SkuGeneratorModal: React.FC<SkuGeneratorModalProps> = ({
     if (!sandboxInput.trim()) return;
     setSandboxLoading(true);
     try {
-      const result = await generateStandardizedSKU(sandboxInput);
+      const result = await generateStandardizedSKU(sandboxInput, sandboxIsOriginal);
       setSandboxOutput({
         sku: result,
         oldSku: 'OLD-SKU-123'
@@ -182,8 +189,8 @@ export const SkuGeneratorModal: React.FC<SkuGeneratorModalProps> = ({
         {activeTab === 'batch' && (
           <div className="p-6 overflow-y-auto custom-scrollbar flex-1 space-y-4">
             {/* Search and Action Bar */}
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-slate-50 p-4 rounded-2xl border border-slate-200">
-              <div className="relative w-full sm:w-80">
+            <div className="flex flex-col md:flex-row items-center justify-between gap-3 bg-slate-50 p-4 rounded-2xl border border-slate-200">
+              <div className="relative w-full md:w-72">
                 <Icons.Search className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" size={18} strokeWidth={2.5} />
                 <input
                   type="text"
@@ -194,7 +201,26 @@ export const SkuGeneratorModal: React.FC<SkuGeneratorModalProps> = ({
                 />
               </div>
 
-              <div className="flex items-center gap-3 w-full sm:w-auto justify-end">
+              <div className="flex flex-wrap items-center gap-3 w-full md:w-auto justify-end">
+                <label className="flex items-center gap-2 cursor-pointer bg-amber-50/80 px-3 py-2 rounded-xl border border-amber-200 text-xs font-bold text-amber-900 hover:bg-amber-100 select-none transition-colors">
+                  <input
+                    type="checkbox"
+                    checked={isGlobalOriginal}
+                    onChange={e => {
+                      const val = e.target.checked;
+                      setIsGlobalOriginal(val);
+                      const newMap: Record<string, boolean> = {};
+                      filteredProds.forEach(p => { newMap[p.id] = val; });
+                      setIsOriginalMap(newMap);
+                    }}
+                    className="rounded border-amber-300 text-amber-600 focus:ring-amber-500 w-4 h-4 cursor-pointer"
+                  />
+                  <span className="flex items-center gap-1">
+                    <Icons.ShieldCheck size={16} className="text-amber-600 shrink-0" />
+                    <span>Este(s) Item(ns) é/são Original(is)? (Sem -GEN)</span>
+                  </span>
+                </label>
+
                 <button
                   type="button"
                   onClick={handleSelectAll}
@@ -231,7 +257,7 @@ export const SkuGeneratorModal: React.FC<SkuGeneratorModalProps> = ({
                   1. O <strong>SKU Antigo</strong> de cada produto é movido para o campo <strong>Código do Fornecedor / Vínculos</strong>.
                 </p>
                 <p>
-                  2. O <strong>Novo SKU Padronizado</strong> é gerado pela IA seguindo as regras logísticas (Ex: <em>KIT-TUBO-LIGA-CRO-ANEL-PARAFUSO-GEN</em>).
+                  2. Marque a caixinha <strong>"É Original"</strong> para produtos originais de marca para <u>NÃO incluir o sufixo -GEN</u>. As cores e modelos são mantidos.
                 </p>
               </div>
             </div>
@@ -242,7 +268,7 @@ export const SkuGeneratorModal: React.FC<SkuGeneratorModalProps> = ({
                 <table className="w-full text-left border-collapse">
                   <thead className="bg-slate-100 sticky top-0 z-10 border-b border-slate-200 text-[10px] font-black uppercase tracking-widest text-slate-500">
                     <tr>
-                      <th className="py-3 px-4 w-10 text-center">
+                      <th className="py-3 px-3 w-10 text-center">
                         <input
                           type="checkbox"
                           checked={selectedIds.length === filteredProds.length && filteredProds.length > 0}
@@ -250,20 +276,22 @@ export const SkuGeneratorModal: React.FC<SkuGeneratorModalProps> = ({
                           className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
                         />
                       </th>
-                      <th className="py-3 px-4">Produto</th>
-                      <th className="py-3 px-4">SKU Antigo (Irá p/ Fornecedor)</th>
-                      <th className="py-3 px-4">Novo SKU Sugerido (IA)</th>
-                      <th className="py-3 px-4 text-center">Ações</th>
+                      <th className="py-3 px-3">Produto</th>
+                      <th className="py-3 px-3 text-center">Original?</th>
+                      <th className="py-3 px-3">SKU Antigo (Irá p/ Fornecedor)</th>
+                      <th className="py-3 px-3">Novo SKU Sugerido (IA)</th>
+                      <th className="py-3 px-3 text-center">Ações</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-xs">
                     {filteredProds.map(p => {
                       const isSelected = selectedIds.includes(p.id);
                       const result = generatedResults[p.id];
+                      const isOrig = isOriginalMap[p.id] !== undefined ? isOriginalMap[p.id] : isGlobalOriginal;
 
                       return (
                         <tr key={p.id} className={`hover:bg-slate-50 transition-colors ${isSelected ? 'bg-indigo-50/30' : ''}`}>
-                          <td className="py-3 px-4 text-center">
+                          <td className="py-3 px-3 text-center">
                             <input
                               type="checkbox"
                               checked={isSelected}
@@ -271,7 +299,7 @@ export const SkuGeneratorModal: React.FC<SkuGeneratorModalProps> = ({
                               className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
                             />
                           </td>
-                          <td className="py-3 px-4 font-bold text-slate-800 max-w-xs">
+                          <td className="py-3 px-3 font-bold text-slate-800 max-w-xs">
                             <p className="line-clamp-2">{p.nome}</p>
                             {p.codigo_fornecedor && (
                               <span className="text-[10px] font-semibold text-slate-400 block mt-0.5">
@@ -279,12 +307,28 @@ export const SkuGeneratorModal: React.FC<SkuGeneratorModalProps> = ({
                               </span>
                             )}
                           </td>
-                          <td className="py-3 px-4 font-mono font-bold text-slate-600">
+                          <td className="py-3 px-3 text-center">
+                            <label className="inline-flex items-center gap-1 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={isOrig}
+                                onChange={e => {
+                                  const val = e.target.checked;
+                                  setIsOriginalMap(prev => ({ ...prev, [p.id]: val }));
+                                }}
+                                className="rounded border-slate-300 text-amber-600 focus:ring-amber-500 w-4 h-4 cursor-pointer"
+                              />
+                              <span className={`text-[9px] font-black uppercase px-1.5 py-0.5 rounded ${isOrig ? 'bg-amber-100 text-amber-900 border border-amber-300' : 'bg-slate-100 text-slate-400'}`}>
+                                {isOrig ? 'ORIGINAL' : 'GENÉRICO'}
+                              </span>
+                            </label>
+                          </td>
+                          <td className="py-3 px-3 font-mono font-bold text-slate-600">
                             <span className="px-2 py-1 bg-slate-100 border border-slate-200 rounded-md">
                               {p.sku_principal}
                             </span>
                           </td>
-                          <td className="py-3 px-4">
+                          <td className="py-3 px-3">
                             {result ? (
                               <div className="space-y-1">
                                 <input
@@ -309,7 +353,7 @@ export const SkuGeneratorModal: React.FC<SkuGeneratorModalProps> = ({
                               <span className="text-slate-400 italic text-[11px]">Aguardando geração...</span>
                             )}
                           </td>
-                          <td className="py-3 px-4 text-center">
+                          <td className="py-3 px-3 text-center">
                             <button
                               type="button"
                               onClick={() => handleGenerateSingle(p)}
@@ -324,7 +368,7 @@ export const SkuGeneratorModal: React.FC<SkuGeneratorModalProps> = ({
                     })}
                     {filteredProds.length === 0 && (
                       <tr>
-                        <td colSpan={5} className="py-10 text-center text-slate-400 italic font-bold">
+                        <td colSpan={6} className="py-10 text-center text-slate-400 italic font-bold">
                           Nenhum produto encontrado.
                         </td>
                       </tr>
@@ -351,7 +395,20 @@ export const SkuGeneratorModal: React.FC<SkuGeneratorModalProps> = ({
                 className="w-full p-4 bg-white border border-slate-200 rounded-xl font-bold text-sm text-slate-800 outline-none focus:border-indigo-500"
               />
 
-              <div className="flex justify-end">
+              <div className="flex items-center justify-between">
+                <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-700 select-none">
+                  <input
+                    type="checkbox"
+                    checked={sandboxIsOriginal}
+                    onChange={e => setSandboxIsOriginal(e.target.checked)}
+                    className="rounded border-slate-300 text-amber-600 focus:ring-amber-500 w-4 h-4 cursor-pointer"
+                  />
+                  <span className="flex items-center gap-1 text-amber-900">
+                    <Icons.ShieldCheck size={16} className="text-amber-600" />
+                    <span>Este item é ORIGINAL? (Não incluir sufixo -GEN)</span>
+                  </span>
+                </label>
+
                 <button
                   type="button"
                   onClick={handleTestSandbox}

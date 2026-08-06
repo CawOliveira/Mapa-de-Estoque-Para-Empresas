@@ -30,7 +30,9 @@ const formatSKU = (val: any) => {
 
 const isCompositionProduct = (p: Product) => {
   if (!p) return false;
-  if (p.tipo_bling === 'E' || p.formato_bling === 'E') return true;
+  const t = String(p.tipo_bling || '').toUpperCase();
+  const f = String(p.formato_bling || '').toUpperCase();
+  if (t === 'E' || f === 'E' || t === 'KIT' || f === 'KIT') return true;
   if (p.estrutura_bling && Array.isArray(p.estrutura_bling.componentes) && p.estrutura_bling.componentes.length > 0) return true;
   return false;
 };
@@ -274,9 +276,53 @@ const App: React.FC = () => {
         });
       }
 
+      const estruturaObj = { componentes: enrichedComps };
+
+      // Atualiza estado local
+      setProds(prev => prev.map(item => item.id_bling === p.id_bling || item.id === p.id ? { 
+        ...item, 
+        tipo_bling: 'E', 
+        formato_bling: 'E', 
+        estrutura_bling: estruturaObj 
+      } : item));
+
+      // Persiste no Supabase automaticamente
+      if (isSupabaseConfigured) {
+        (async () => {
+          try {
+            // 1. Atualiza na tabela principal 'produtos'
+            await supabase.from('produtos').update({
+              tipo_bling: 'E',
+              formato_bling: 'E',
+              estrutura_bling: estruturaObj
+            }).eq('id', p.id);
+
+            // 2. Salva relacionalmente na tabela 'composicoes_produtos'
+            if (p.id_bling) {
+              const rows = enrichedComps.map(c => ({
+                id_bling_pai: String(p.id_bling),
+                sku_pai: p.sku_principal || '',
+                nome_pai: p.nome || '',
+                id_bling_filho: String(c.produto?.id || ''),
+                sku_filho: String(c.produto?.codigo || ''),
+                nome_filho: String(c.produto?.nome || ''),
+                quantidade: Number(c.quantidade || c.qtde || 1)
+              }));
+
+              await supabase.from('composicoes_produtos').delete().eq('id_bling_pai', String(p.id_bling));
+              if (rows.length > 0) {
+                await supabase.from('composicoes_produtos').insert(rows);
+              }
+            }
+          } catch (e) {
+            console.warn("Aviso ao salvar composição no Supabase:", e);
+          }
+        })();
+      }
+
       setCompositionModal({
         isOpen: true,
-        product: p,
+        product: { ...p, tipo_bling: 'E', formato_bling: 'E', estrutura_bling: estruturaObj },
         overrideCount,
         loading: false,
         isComposition: true,
@@ -542,8 +588,13 @@ const App: React.FC = () => {
                   )
               );
               
+              const bpTipo = String(bp.tipo || '').toUpperCase();
+              const bpFormato = String(bp.formato || '').toUpperCase();
+              const isCompBp = bpTipo === 'E' || bpFormato === 'E';
+
               if (existingList.length > 0) {
                   for (const existing of existingList) {
+                      const isComp = isCompBp || String(existing.tipo_bling).toUpperCase() === 'E' || String(existing.formato_bling).toUpperCase() === 'E';
                       toUpsert.push({
                           id: existing.id,
                           id_bling: blingId,
@@ -551,8 +602,9 @@ const App: React.FC = () => {
                           nome: bp.nome,
                           image_url: bp.imagemURL || existing.image_url || '',
                           estoque_bling: bp.estoque?.saldoVirtualTotal || 0,
-                          tipo_bling: bp.tipo || existing.tipo_bling || 'S',
-                          formato_bling: bp.formato || existing.formato_bling || 'S',
+                          tipo_bling: isComp ? 'E' : (bp.tipo || existing.tipo_bling || 'S'),
+                          formato_bling: isComp ? 'E' : (bp.formato || existing.formato_bling || 'S'),
+                          estrutura_bling: existing.estrutura_bling || null,
                           extras: existing.extras,
                           id_rua: existing.id_rua,
                           numero: existing.numero,
@@ -570,8 +622,9 @@ const App: React.FC = () => {
                       nome: bp.nome,
                       image_url: bp.imagemURL || '',
                       estoque_bling: bp.estoque?.saldoVirtualTotal || 0,
-                      tipo_bling: bp.tipo || 'S',
-                      formato_bling: bp.formato || 'S',
+                      tipo_bling: isCompBp ? 'E' : (bp.tipo || 'S'),
+                      formato_bling: isCompBp ? 'E' : (bp.formato || 'S'),
+                      estrutura_bling: null,
                       extras: '',
                       id_rua: null,
                       numero: 0,
@@ -607,6 +660,94 @@ const App: React.FC = () => {
           setSyncingBling(false);
           setSyncProgress('');
       }
+  };
+
+  const handleSyncCompositionsFromBling = async () => {
+    const compProds = prods.filter(p => isCompositionProduct(p) || String(p.tipo_bling).toUpperCase() === 'E' || String(p.formato_bling).toUpperCase() === 'E');
+    if (compProds.length === 0) {
+      showToast("Nenhum kit/composição encontrado no cadastro. Sincronize com o Bling primeiro.");
+      return;
+    }
+    setSyncingBling(true);
+    setSyncProgress(`Buscando detalhes de ${compProds.length} kits no Bling...`);
+    try {
+      const { fetchBlingProductDetail } = await import('./services/bling');
+      let count = 0;
+      const compRowsToInsert: any[] = [];
+      const updatedProdsList = [...prods];
+
+      for (const p of compProds) {
+        if (!p.id_bling) continue;
+        count++;
+        setSyncProgress(`Baixando Kit ${count}/${compProds.length}: ${p.nome.slice(0, 25)}...`);
+        try {
+          if (count > 1) await new Promise(r => setTimeout(r, 350));
+          const detail = await fetchBlingProductDetail(Number(p.id_bling));
+          const rawComps = detail?.estrutura?.componentes || detail?.estrutura?.itens || detail?.componentes || [];
+          if (rawComps.length > 0) {
+            const enrichedComps: any[] = [];
+            for (const c of rawComps) {
+              const compId = c.produto?.id || c.id;
+              let compCode = c.produto?.codigo || c.codigo || '';
+              let compName = c.produto?.nome || c.nome || '';
+              const localMatch = updatedProdsList.find(x => (x.id_bling && String(x.id_bling) === String(compId)) || (x.sku_principal && compCode && x.sku_principal.toLowerCase() === compCode.toLowerCase()));
+              if (localMatch) {
+                compCode = compCode || localMatch.sku_principal;
+                compName = compName || localMatch.nome;
+              }
+              enrichedComps.push({
+                produto: { id: compId, codigo: compCode, nome: compName },
+                quantidade: Number(c.quantidade || c.qtde || 1)
+              });
+
+              compRowsToInsert.push({
+                id_bling_pai: String(p.id_bling),
+                sku_pai: p.sku_principal || '',
+                nome_pai: p.nome || '',
+                id_bling_filho: String(compId || ''),
+                sku_filho: compCode,
+                nome_filho: compName,
+                quantidade: Number(c.quantidade || c.qtde || 1)
+              });
+            }
+
+            const estObj = { componentes: enrichedComps };
+            const idx = updatedProdsList.findIndex(x => x.id === p.id);
+            if (idx !== -1) {
+              updatedProdsList[idx] = {
+                ...updatedProdsList[idx],
+                tipo_bling: 'E',
+                formato_bling: 'E',
+                estrutura_bling: estObj
+              };
+            }
+          }
+        } catch (e) {
+          console.warn(`Erro ao buscar componentes do kit ${p.nome}:`, e);
+        }
+      }
+
+      setProds(updatedProdsList);
+
+      if (isSupabaseConfigured && compRowsToInsert.length > 0) {
+        setSyncProgress("Salvando composições no Supabase...");
+        const parentIds = Array.from(new Set(compRowsToInsert.map(r => r.id_bling_pai)));
+        for (const pid of parentIds) {
+          await supabase.from('composicoes_produtos').delete().eq('id_bling_pai', pid);
+        }
+        const BATCH_SIZE = 500;
+        for (let i = 0; i < compRowsToInsert.length; i += BATCH_SIZE) {
+          await supabase.from('composicoes_produtos').insert(compRowsToInsert.slice(i, i + BATCH_SIZE));
+        }
+      }
+
+      showToast(`✅ Composições de ${compProds.length} kits salvas no banco com sucesso!`);
+    } catch (err: any) {
+      showToast(`❌ Erro ao baixar composições: ${err.message}`);
+    } finally {
+      setSyncingBling(false);
+      setSyncProgress('');
+    }
   };
 
   useEffect(() => {
@@ -735,10 +876,13 @@ const App: React.FC = () => {
   const skuRef = useRef<HTMLInputElement>(null);
   const extrasRef = useRef<HTMLInputElement>(null);
   const codigoFornecedorRef = useRef<HTMLInputElement>(null);
+  const isOriginalCheckboxRef = useRef<HTMLInputElement>(null);
 
   const handleGenerateSingleSkuInForm = async () => {
     const currentName = nomeRef.current?.value || '';
     const currentSku = skuRef.current?.value || editItem?.sku_principal || clonedProduct?.sku_principal || '';
+    const isOriginal = isOriginalCheckboxRef.current?.checked || false;
+
     if (!currentName.trim()) {
       showToast("Preencha a Descrição do produto primeiro para gerar o SKU!");
       return;
@@ -746,7 +890,7 @@ const App: React.FC = () => {
     
     setGeneratingSkuInForm(true);
     try {
-      const newSku = await generateStandardizedSKU(currentName);
+      const newSku = await generateStandardizedSKU(currentName, isOriginal);
       
       // Transform old SKU into supplier code / extras
       if (currentSku && currentSku !== newSku) {
@@ -1065,6 +1209,47 @@ const App: React.FC = () => {
       }
       
       if (allProds.length > 0) {
+        // Tenta carregar composições salvas no banco Supabase para hidratar kits
+        try {
+          const { data: compData } = await supabase.from('composicoes_produtos').select('*').limit(10000);
+          if (compData && compData.length > 0) {
+            const compMap = new Map<string, any[]>();
+            for (const row of compData) {
+              const keyBling = String(row.id_bling_pai || '');
+              const keySku = String(row.sku_pai || '').toLowerCase();
+              const compItem = {
+                produto: { id: row.id_bling_filho, codigo: row.sku_filho, nome: row.nome_filho },
+                quantidade: Number(row.quantidade || 1)
+              };
+              if (keyBling) {
+                if (!compMap.has('id_' + keyBling)) compMap.set('id_' + keyBling, []);
+                compMap.get('id_' + keyBling)!.push(compItem);
+              }
+              if (keySku) {
+                if (!compMap.has('sku_' + keySku)) compMap.set('sku_' + keySku, []);
+                compMap.get('sku_' + keySku)!.push(compItem);
+              }
+            }
+
+            allProds = allProds.map(p => {
+              const keyBling = p.id_bling ? 'id_' + String(p.id_bling) : '';
+              const keySku = p.sku_principal ? 'sku_' + String(p.sku_principal).toLowerCase() : '';
+              const components = (keyBling && compMap.get(keyBling)) || (keySku && compMap.get(keySku));
+              if (components && components.length > 0) {
+                return {
+                  ...p,
+                  tipo_bling: 'E',
+                  formato_bling: 'E',
+                  estrutura_bling: { componentes: components }
+                };
+              }
+              return p;
+            });
+          }
+        } catch (errComp) {
+          console.warn("Aviso ao carregar composições salvas:", errComp);
+        }
+
         // Filtra produtos que estão na fila para serem excluídos
         const pendingDeletes = queue.filter(q => q.type === 'DELETE_PRODUCT').map(q => q.id);
         const filteredProds = allProds.map(p => {
@@ -1260,6 +1445,9 @@ const App: React.FC = () => {
       if (filter === 'composition' && !isComp) {
         return false;
       }
+      if ((filter === 'no-composition' || filter === 'no-comp-no-dup') && isComp) {
+        return false;
+      }
 
       const extras = (p.extras || "").toLowerCase();
       const codForn = (p.codigo_fornecedor || "").toLowerCase();
@@ -1284,6 +1472,17 @@ const App: React.FC = () => {
       
       return m;
     });
+
+    if (filter === 'no-duplicates' || filter === 'no-comp-no-dup') {
+      const seenSkus = new Set<string>();
+      result = result.filter(p => {
+        const skuKey = (p.sku_principal || '').trim().toLowerCase();
+        if (!skuKey) return true;
+        if (seenSkus.has(skuKey)) return false;
+        seenSkus.add(skuKey);
+        return true;
+      });
+    }
 
     if (filter === 'street' && selStreet) {
         return [...result].sort((a, b) => {
@@ -2452,10 +2651,27 @@ const App: React.FC = () => {
                   </div>
 
                   <div className="flex flex-wrap gap-2">
-                     <button onClick={() => { setFilter(filter === 'pending' ? 'all' : 'pending'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-4 py-3 rounded-xl font-black uppercase text-[10px] border-2 ${filter === 'pending' ? 'bg-red-600 text-white border-red-600' : 'bg-white text-slate-600 border-slate-200'}`}>PENDENTES</button>
-                      <button onClick={() => { setFilter(filter === 'composition' ? 'all' : 'composition'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-4 py-3 rounded-xl font-black uppercase text-[10px] border-2 flex items-center justify-center gap-1.5 transition-all ${filter === 'composition' ? 'bg-purple-600 text-white border-purple-600' : 'bg-purple-50 text-purple-800 border-purple-200 hover:bg-purple-100'}`}>
-                        <Icons.Layers size={14} /> COMPOSIÇÕES ({prods.filter(p => isCompositionProduct(p)).length})
-                      </button>
+                     <button onClick={() => { setFilter(filter === 'pending' ? 'all' : 'pending'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-3 py-2 rounded-xl font-black uppercase text-[10px] border-2 ${filter === 'pending' ? 'bg-red-600 text-white border-red-600' : 'bg-white text-slate-600 border-slate-200'}`}>PENDENTES</button>
+                     <button onClick={() => { setFilter(filter === 'composition' ? 'all' : 'composition'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-3 py-2 rounded-xl font-black uppercase text-[10px] border-2 flex items-center justify-center gap-1.5 transition-all ${filter === 'composition' ? 'bg-purple-600 text-white border-purple-600' : 'bg-purple-50 text-purple-800 border-purple-200 hover:bg-purple-100'}`}>
+                        <Icons.Layers size={14} /> KITS ({prods.filter(p => isCompositionProduct(p)).length})
+                     </button>
+                     <button 
+                        onClick={handleSyncCompositionsFromBling} 
+                        disabled={syncingBling}
+                        title="Baixar a estrutura de todos os kits/composições do Bling e salvar no banco"
+                        className="flex-1 md:flex-none px-3 py-2 rounded-xl font-black uppercase text-[10px] border-2 bg-purple-100 text-purple-900 border-purple-300 hover:bg-purple-200 transition-all flex items-center justify-center gap-1 disabled:opacity-50"
+                     >
+                        <Icons.Download size={13} /> SINC. COMPOSIÇÕES
+                     </button>
+                     <button onClick={() => { setFilter(filter === 'no-composition' ? 'all' : 'no-composition'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-3 py-2 rounded-xl font-black uppercase text-[10px] border-2 flex items-center justify-center gap-1.5 transition-all ${filter === 'no-composition' ? 'bg-blue-600 text-white border-blue-600' : 'bg-blue-50 text-blue-800 border-blue-200 hover:bg-blue-100'}`}>
+                        SEM KITS
+                     </button>
+                     <button onClick={() => { setFilter(filter === 'no-duplicates' ? 'all' : 'no-duplicates'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-3 py-2 rounded-xl font-black uppercase text-[10px] border-2 flex items-center justify-center gap-1.5 transition-all ${filter === 'no-duplicates' ? 'bg-amber-600 text-white border-amber-600' : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'}`}>
+                        SEM DUPLICATAS
+                     </button>
+                     <button onClick={() => { setFilter(filter === 'no-comp-no-dup' ? 'all' : 'no-comp-no-dup'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-3 py-2 rounded-xl font-black uppercase text-[10px] border-2 flex items-center justify-center gap-1.5 transition-all ${filter === 'no-comp-no-dup' ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'}`}>
+                        ⚡ SEM KITS & DUP.
+                     </button>
                      {!isTransferMode ? (
                        <button 
                           onClick={() => setIsTransferMode(true)} 
@@ -3295,7 +3511,20 @@ const App: React.FC = () => {
                              </div>
                              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                                 <div className="space-y-1">
-                                  <div className="flex justify-between items-center"><label className="font-bold text-[10px] uppercase ml-1">Código SKU</label>{!isClone && !isCompItem && (<button type="button" onClick={handleGenerateSingleSkuInForm} disabled={generatingSkuInForm} className="text-[10px] font-black uppercase text-indigo-600 hover:text-indigo-800 flex items-center gap-1 bg-indigo-50 px-2 py-0.5 rounded-lg border border-indigo-200 transition-all hover:bg-indigo-100">{generatingSkuInForm ? (<><Icons.RefreshCw className="animate-spin" size={12} /> Gerando...</>) : (<><Icons.Sparkles size={12} className="text-indigo-500" /> Gerar SKU (IA)</>)}</button>)}</div>
+                                  <div className="flex justify-between items-center gap-1">
+                                    <label className="font-bold text-[10px] uppercase ml-1">Código SKU</label>
+                                    {!isClone && !isCompItem && (
+                                      <div className="flex items-center gap-2">
+                                        <label className="flex items-center gap-1 text-[10px] font-bold text-amber-800 bg-amber-50 px-2 py-0.5 rounded-lg border border-amber-200 cursor-pointer select-none">
+                                          <input ref={isOriginalCheckboxRef} type="checkbox" className="rounded border-amber-300 text-amber-600 focus:ring-amber-500 w-3 h-3 cursor-pointer" />
+                                          <span>Original</span>
+                                        </label>
+                                        <button type="button" onClick={handleGenerateSingleSkuInForm} disabled={generatingSkuInForm} className="text-[10px] font-black uppercase text-indigo-600 hover:text-indigo-800 flex items-center gap-1 bg-indigo-50 px-2 py-0.5 rounded-lg border border-indigo-200 transition-all hover:bg-indigo-100">
+                                          {generatingSkuInForm ? (<><Icons.RefreshCw className="animate-spin" size={12} /> Gerando...</>) : (<><Icons.Sparkles size={12} className="text-indigo-500" /> Gerar SKU (IA)</>)}
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
                                   <input ref={skuRef} name="s" defaultValue={editItem?.sku_principal || clonedProduct?.sku_principal} readOnly={isClone || isCompItem} placeholder="Código" required className={`w-full rounded-xl ${isClone || isCompItem ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
                                 </div>
                                 <div className="space-y-1">
@@ -4354,9 +4583,27 @@ const App: React.FC = () => {
                 <div>
                   <h3 className="font-bold text-lg text-slate-800">Configurar Acesso</h3>
                   <p className="text-sm text-slate-500 mt-1">Insira suas credenciais do aplicativo Bling (API v3) para sincronizar seus produtos e estoque.</p>
-                  <p className="text-xs text-indigo-600 mt-2 font-bold flex items-center gap-2">
-                    <Icons.Info size={14} /> URL de Redirecionamento Callback (Bling): {window.location.origin}/
-                  </p>
+                  <div className="mt-3 p-3 bg-indigo-50 border border-indigo-200 rounded-xl space-y-2 text-xs text-indigo-900">
+                    <p className="font-bold flex items-center gap-2 text-indigo-700">
+                      <Icons.Info size={16} /> URLs de Configuração no Aplicativo Bling (API v3):
+                    </p>
+                    <div className="space-y-1">
+                      <p className="font-semibold text-[11px] text-slate-600">
+                        • <strong>URL de Redirecionamento (Callback OAuth):</strong>
+                      </p>
+                      <code className="block p-2 bg-white rounded border border-indigo-200 text-indigo-950 font-mono text-[11px] select-all">
+                        {window.location.origin}/
+                      </code>
+                    </div>
+                    <div className="space-y-1 pt-1">
+                      <p className="font-semibold text-[11px] text-slate-600">
+                        • <strong>URL do Webhook (Notificações do Bling):</strong>
+                      </p>
+                      <code className="block p-2 bg-white rounded border border-indigo-200 text-emerald-700 font-mono text-[11px] select-all">
+                        {window.location.origin}/api/bling-webhook
+                      </code>
+                    </div>
+                  </div>
                 </div>
                 
                 <div className="space-y-4">
