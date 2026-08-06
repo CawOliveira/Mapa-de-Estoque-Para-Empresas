@@ -28,6 +28,13 @@ const formatSKU = (val: any) => {
     return s;
 };
 
+const isCompositionProduct = (p: Product) => {
+  if (!p) return false;
+  if (p.tipo_bling === 'E' || p.formato_bling === 'E') return true;
+  if (p.estrutura_bling && Array.isArray(p.estrutura_bling.componentes) && p.estrutura_bling.componentes.length > 0) return true;
+  return false;
+};
+
 interface PalletPositionProps {
   id: string;
   posNum: number;
@@ -180,16 +187,91 @@ const App: React.FC = () => {
 
     try {
       const { fetchBlingProductDetail } = await import('./services/bling');
-      const detail = await fetchBlingProductDetail(Number(p.id_bling));
+      const blingId = Number(p.id_bling);
+
+      let detail: any = null;
+      if (blingId > 0) {
+        try {
+          detail = await fetchBlingProductDetail(blingId);
+        } catch (detailErr: any) {
+          console.warn(`Erro ao buscar detalhe do produto no Bling (ID ${blingId}):`, detailErr);
+        }
+      }
       
+      const rawComps = detail?.estrutura?.componentes ||
+                       detail?.estrutura?.itens ||
+                       detail?.estrutura?.produtos ||
+                       detail?.componentes ||
+                       [];
+
       const isComp = detail?.tipo === 'E' || 
                      detail?.formato === 'E' || 
-                     (detail?.estrutura && detail?.estrutura?.componentes && detail?.estrutura?.componentes?.length > 0);
+                     rawComps.length > 0;
 
-      const comps = detail?.estrutura?.componentes || [];
+      if (!isComp || rawComps.length === 0) {
+        setProds(prev => prev.map(item => item.id_bling === p.id_bling ? { ...item, tipo_bling: detail?.tipo || 'S', formato_bling: detail?.formato || 'S', estrutura_bling: null } : item));
+        setCompositionModal({
+          isOpen: false,
+          product: null,
+          overrideCount: undefined,
+          loading: false,
+          isComposition: false,
+          detail: null,
+          components: [],
+          error: null
+        });
+        showToast(`ℹ️ "${p.nome}" é um produto simples no Bling (sem componentes/estrutura).`);
+        return;
+      }
 
-      if (isComp) {
-        setProds(prev => prev.map(item => item.id_bling === p.id_bling ? { ...item, tipo_bling: 'E', formato_bling: 'E' } : item));
+      setProds(prev => prev.map(item => item.id_bling === p.id_bling ? { ...item, tipo_bling: 'E', formato_bling: 'E' } : item));
+
+      const enrichedComps: any[] = [];
+      for (let i = 0; i < rawComps.length; i++) {
+        const comp = rawComps[i];
+        const compId = comp.produto?.id || comp.id_produto || comp.idProduto || comp.id;
+        let compCode = comp.produto?.codigo || comp.codigo || comp.sku || comp.sku_principal;
+        let compName = comp.produto?.nome || comp.nome || comp.descricao;
+
+        const localMatch = prods.find(
+          item => (compId && String(item.id_bling) === String(compId)) ||
+                  (compCode && item.sku_principal?.trim().toLowerCase() === String(compCode).trim().toLowerCase())
+        );
+
+        if (localMatch) {
+          compCode = compCode || localMatch.sku_principal;
+          compName = compName || localMatch.nome;
+        }
+
+        if (compId && (!compCode || !compName || compCode === 'N/A' || compName === 'Componente')) {
+          try {
+            if (i > 0) {
+              await new Promise(r => setTimeout(r, 350));
+            }
+            const cDetail = await fetchBlingProductDetail(Number(compId));
+            if (cDetail) {
+              compCode = compCode || cDetail.codigo;
+              compName = compName || cDetail.nome;
+
+              if (!localMatch && cDetail.codigo) {
+                const match2 = prods.find(item => item.sku_principal?.trim().toLowerCase() === String(cDetail.codigo).trim().toLowerCase());
+                if (match2 && !compName) compName = match2.nome;
+              }
+            }
+          } catch (e) {
+            console.warn(`Erro ao buscar detalhe do componente Bling ID ${compId}:`, e);
+          }
+        }
+
+        enrichedComps.push({
+          ...comp,
+          produto: {
+            ...comp.produto,
+            id: compId,
+            codigo: compCode || 'SEM SKU',
+            nome: compName || 'Componente sem nome'
+          }
+        });
       }
 
       setCompositionModal({
@@ -197,24 +279,19 @@ const App: React.FC = () => {
         product: p,
         overrideCount,
         loading: false,
-        isComposition: isComp,
+        isComposition: true,
         detail,
-        components: comps,
+        components: enrichedComps,
         error: null
       });
     } catch (err: any) {
       console.warn("Erro ao buscar detalhes da composição no Bling:", err);
-      const isNameComp = p.tipo_bling === 'E' || 
-                         p.nome.toLowerCase().includes('kit') || 
-                         p.nome.toLowerCase().includes('composição') || 
-                         p.nome.toLowerCase().includes('composicao');
-
       setCompositionModal({
         isOpen: true,
         product: p,
         overrideCount,
         loading: false,
-        isComposition: isNameComp,
+        isComposition: p.tipo_bling === 'E',
         detail: null,
         components: [],
         error: err?.message || 'Não foi possível buscar a estrutura da composição no Bling'
@@ -228,15 +305,27 @@ const App: React.FC = () => {
           return;
       }
 
-      const isSuspectedComposition = p.tipo_bling === 'E' || 
-                                     p.formato_bling === 'E' || 
-                                     p.nome.toLowerCase().includes('kit') || 
-                                     p.nome.toLowerCase().includes('composição') || 
-                                     p.nome.toLowerCase().includes('composicao');
-
       if (!bypassCompositionCheck) {
-        openCompositionCheck(p, overrideCount);
-        return;
+        if (isCompositionProduct(p)) {
+          openCompositionCheck(p, overrideCount);
+          return;
+        }
+
+        try {
+          const { fetchBlingProductDetail } = await import('./services/bling');
+          const detail = await fetchBlingProductDetail(Number(p.id_bling));
+          const rawComps = detail?.estrutura?.componentes || detail?.estrutura?.itens || detail?.componentes || [];
+          const isComp = detail?.tipo === 'E' || detail?.formato === 'E' || rawComps.length > 0;
+          if (isComp) {
+            setProds(prev => prev.map(item => item.id_bling === p.id_bling ? { ...item, tipo_bling: 'E', formato_bling: 'E' } : item));
+            openCompositionCheck(p, overrideCount);
+            return;
+          } else {
+            setProds(prev => prev.map(item => item.id_bling === p.id_bling ? { ...item, tipo_bling: detail?.tipo || 'S', formato_bling: detail?.formato || 'S' } : item));
+          }
+        } catch (e) {
+          console.warn("Não foi possível verificar se o produto é composição no Bling", e);
+        }
       }
 
       setCompositionModal(prev => ({ ...prev, isOpen: false }));
@@ -445,23 +534,32 @@ const App: React.FC = () => {
               const sku = String(bp.codigo).trim();
               if (!sku) continue; // Skip products without SKU
               
-              const existingList = prods.filter(p => p.sku_principal === sku);
+              const blingId = String(bp.id);
+              const existingList = prods.filter(p => 
+                  !p.nome.startsWith('[EXCLUÍDO]') && (
+                      (p.id_bling && String(p.id_bling) === blingId) ||
+                      (p.sku_principal && p.sku_principal.trim().toLowerCase() === sku.toLowerCase())
+                  )
+              );
               
               if (existingList.length > 0) {
                   for (const existing of existingList) {
                       toUpsert.push({
                           id: existing.id,
-                          id_bling: String(bp.id),
-                          sku_principal: existing.sku_principal,
+                          id_bling: blingId,
+                          sku_principal: sku,
                           nome: bp.nome,
-                          image_url: bp.imagemURL || '',
+                          image_url: bp.imagemURL || existing.image_url || '',
                           estoque_bling: bp.estoque?.saldoVirtualTotal || 0,
+                          tipo_bling: bp.tipo || existing.tipo_bling || 'S',
+                          formato_bling: bp.formato || existing.formato_bling || 'S',
                           extras: existing.extras,
                           id_rua: existing.id_rua,
                           numero: existing.numero,
                           nivel: existing.nivel,
                           lado: existing.lado,
-                          ultima_contagem: existing.ultima_contagem
+                          ultima_contagem: existing.ultima_contagem,
+                          data_ultima_contagem: existing.data_ultima_contagem
                       });
                   }
               } else {
@@ -472,6 +570,8 @@ const App: React.FC = () => {
                       nome: bp.nome,
                       image_url: bp.imagemURL || '',
                       estoque_bling: bp.estoque?.saldoVirtualTotal || 0,
+                      tipo_bling: bp.tipo || 'S',
+                      formato_bling: bp.formato || 'S',
                       extras: '',
                       id_rua: null,
                       numero: 0,
@@ -1155,7 +1255,7 @@ const App: React.FC = () => {
         if (!isDeleted) return false;
       }
 
-      const isComp = p.tipo_bling === 'E' || p.formato_bling === 'E' || !!p.estrutura_bling || (p.nome && (p.nome.toLowerCase().includes('kit') || p.nome.toLowerCase().includes('composição') || p.nome.toLowerCase().includes('composicao')));
+      const isComp = isCompositionProduct(p);
 
       if (filter === 'composition' && !isComp) {
         return false;
@@ -2354,7 +2454,7 @@ const App: React.FC = () => {
                   <div className="flex flex-wrap gap-2">
                      <button onClick={() => { setFilter(filter === 'pending' ? 'all' : 'pending'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-4 py-3 rounded-xl font-black uppercase text-[10px] border-2 ${filter === 'pending' ? 'bg-red-600 text-white border-red-600' : 'bg-white text-slate-600 border-slate-200'}`}>PENDENTES</button>
                       <button onClick={() => { setFilter(filter === 'composition' ? 'all' : 'composition'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-4 py-3 rounded-xl font-black uppercase text-[10px] border-2 flex items-center justify-center gap-1.5 transition-all ${filter === 'composition' ? 'bg-purple-600 text-white border-purple-600' : 'bg-purple-50 text-purple-800 border-purple-200 hover:bg-purple-100'}`}>
-                        <Icons.Layers size={14} /> COMPOSIÇÕES ({prods.filter(p => p.tipo_bling === 'E' || p.formato_bling === 'E' || !!p.estrutura_bling || (p.nome && (p.nome.toLowerCase().includes('kit') || p.nome.toLowerCase().includes('composição') || p.nome.toLowerCase().includes('composicao')))).length})
+                        <Icons.Layers size={14} /> COMPOSIÇÕES ({prods.filter(p => isCompositionProduct(p)).length})
                       </button>
                      {!isTransferMode ? (
                        <button 
@@ -2445,7 +2545,7 @@ const App: React.FC = () => {
                                    <h4 className="font-black text-xs md:text-sm uppercase line-clamp-2 h-9 leading-tight mb-2">{p.nome}</h4>
                                    <div className="flex flex-wrap gap-1 items-center">
                                       <span className="text-[9px] font-black text-indigo-700 bg-indigo-50 px-2 py-1 rounded border border-indigo-200">{formatSKU(p.sku_principal)}</span>
-                                      {(p.tipo_bling === 'E' || p.formato_bling === 'E' || p.nome.toLowerCase().includes('kit') || p.nome.toLowerCase().includes('composição') || p.nome.toLowerCase().includes('composicao')) && (
+                                      {isCompositionProduct(p) && (
                                         <span className="text-[9px] font-black text-purple-700 bg-purple-100 px-2 py-0.5 rounded border border-purple-300 flex items-center gap-1" title="Anúncio com Composição (Kit) no Bling">
                                           <Icons.Layers size={10} className="text-purple-600" /> COMPOSIÇÃO (KIT)
                                         </span>
@@ -2495,7 +2595,7 @@ const App: React.FC = () => {
                                      </span>
                                    </div>
                                    
-                                   {(p.tipo_bling === 'E' || p.formato_bling === 'E' || p.nome.toLowerCase().includes('kit') || p.nome.toLowerCase().includes('composição') || p.nome.toLowerCase().includes('composicao')) && (
+                                   {isCompositionProduct(p) && (
                                      <button
                                        type="button"
                                        onClick={() => openCompositionCheck(p)}
@@ -2562,7 +2662,7 @@ const App: React.FC = () => {
                                <h4 className="font-black text-xs md:text-sm uppercase line-clamp-2 h-9 leading-tight mb-2">{p.nome}</h4>
                                <div className="flex flex-wrap gap-1 items-center">
                                   <span className="text-[9px] font-black text-indigo-700 bg-indigo-50 px-2 py-1 rounded border border-indigo-200">{formatSKU(p.sku_principal)}</span>
-                                  {(p.tipo_bling === 'E' || p.formato_bling === 'E' || p.nome.toLowerCase().includes('kit') || p.nome.toLowerCase().includes('composição') || p.nome.toLowerCase().includes('composicao')) && (
+                                  {isCompositionProduct(p) && (
                                     <span className="text-[9px] font-black text-purple-700 bg-purple-100 px-2 py-0.5 rounded border border-purple-300 flex items-center gap-1" title="Anúncio com Composição (Kit) no Bling">
                                       <Icons.Layers size={10} className="text-purple-600" /> COMPOSIÇÃO (KIT)
                                     </span>
@@ -2614,7 +2714,7 @@ const App: React.FC = () => {
                                  </span>
                                </div>
                                
-                                   {(p.tipo_bling === 'E' || p.formato_bling === 'E' || p.nome.toLowerCase().includes('kit') || p.nome.toLowerCase().includes('composição') || p.nome.toLowerCase().includes('composicao')) && (
+                                   {isCompositionProduct(p) && (
                                      <button
                                        type="button"
                                        onClick={() => openCompositionCheck(p)}
@@ -2881,7 +2981,7 @@ const App: React.FC = () => {
                     const newSku = String(fd.get('s') || '').trim();
                     const newName = String(fd.get('n') || '').trim();
 
-                    const isCompItem = oldItem && (oldItem.tipo_bling === 'E' || oldItem.formato_bling === 'E' || oldItem.nome.toLowerCase().includes('kit') || oldItem.nome.toLowerCase().includes('composição') || oldItem.nome.toLowerCase().includes('composicao'));
+                    const isCompItem = oldItem && ((isCompositionProduct(oldItem)));
                     if (isCompItem) {
                       if (oldItem.sku_principal && newSku.toLowerCase() !== oldItem.sku_principal.toLowerCase()) {
                         showToast("🔒 BLOQUEADO: Não é permitido alterar o SKU de um produto Composto (Kit).");
@@ -3074,7 +3174,7 @@ const App: React.FC = () => {
                     }
 
                     // Sincronizar alterações de SKU, Nome e Código de Fornecedor com o Bling (Apenas para produtos simples)
-                    const isCompSave = p.tipo_bling === 'E' || p.formato_bling === 'E' || p.nome.toLowerCase().includes('kit') || p.nome.toLowerCase().includes('composição') || p.nome.toLowerCase().includes('composicao');
+                    const isCompSave = isCompositionProduct(p);
                     if (isCompSave) {
                       showToast(editItem ? '✅ Posição e dados locais salvos! (Bling: Cadastro do Kit mantido intacto)' : '✅ Cadastrado localmente!');
                     } else if (p.id_bling && parseFloat(String(p.id_bling)) > 0) {
@@ -3109,7 +3209,7 @@ const App: React.FC = () => {
 
                         const sortedInstances = [...sameNameInstances].sort((a,b) => a.id.localeCompare(b.id));
                         const isClone = (editItem && editItem.id !== sortedInstances[0]?.id) || !!clonedProduct;
-                        const isCompItem = !!(editItem && (editItem.tipo_bling === 'E' || editItem.formato_bling === 'E' || editItem.nome.toLowerCase().includes('kit') || editItem.nome.toLowerCase().includes('composição') || editItem.nome.toLowerCase().includes('composicao')));
+                        const isCompItem = !!(editItem && ((isCompositionProduct(editItem))));
                         const itemForDate = editItem || (clonedProduct ? (clonedProduct as Product) : null);
                         const countTs = itemForDate ? getProductCountTimestamp(itemForDate, movements) : null;
                         const defaultDateStr = countTs 
@@ -3254,10 +3354,10 @@ const App: React.FC = () => {
                                handleSyncItemBling(editItem, currentUc);
                             }} 
                             disabled={syncingItemId === editItem.id}
-                            className={`w-full text-white rounded-xl py-4 font-black text-[10px] md:text-sm transition-all flex items-center justify-center gap-2 disabled:opacity-50 ${syncingItemId === editItem.id ? 'bg-slate-400' : 'bg-emerald-500 hover:bg-emerald-600 shadow-emerald-500/20 shadow-lg'}`}
+                            className={`w-full text-white rounded-xl py-4 font-black text-[10px] md:text-sm transition-all flex items-center justify-center gap-2 disabled:opacity-50 ${syncingItemId === editItem.id ? 'bg-slate-400' : isCompositionProduct(editItem) ? 'bg-purple-600 hover:bg-purple-700 shadow-purple-500/20 shadow-lg' : 'bg-emerald-500 hover:bg-emerald-600 shadow-emerald-500/20 shadow-lg'}`}
                           >
-                            {syncingItemId === editItem.id ? <Icons.Loader size={16} className="animate-spin" /> : <Icons.RefreshCw size={16} />}
-                            ENVIAR BALANÇO PARA O BLING
+                            {syncingItemId === editItem.id ? <Icons.Loader size={16} className="animate-spin" /> : isCompositionProduct(editItem) ? <Icons.Layers size={16} /> : <Icons.RefreshCw size={16} />}
+                            {isCompositionProduct(editItem) ? 'VERIFICAR COMPOSIÇÃO / ESTRUTURA DO KIT' : 'ENVIAR BALANÇO PARA O BLING'}
                           </button>
                         )}
                         <div className="flex gap-3">
@@ -4184,7 +4284,7 @@ const App: React.FC = () => {
                               <td className="py-3 px-4">
                                 <div className="flex flex-col gap-1">
                                   <span className="font-black text-sm text-slate-800">{p.sku_principal}</span>
-                                  {(p.tipo_bling === 'E' || p.formato_bling === 'E' || !!p.estrutura_bling || (p.nome && (p.nome.toLowerCase().includes('kit') || p.nome.toLowerCase().includes('composição') || p.nome.toLowerCase().includes('composicao')))) && (
+                                  {isCompositionProduct(p) && (
                                     <span className="text-[9px] font-black text-purple-700 bg-purple-100 border border-purple-300 px-2 py-0.5 rounded-md w-fit flex items-center gap-1">
                                       <Icons.Layers size={10} className="text-purple-600" /> COMPOSIÇÃO (KIT)
                                     </span>
@@ -4408,7 +4508,7 @@ const App: React.FC = () => {
                             const compQty = comp.quantidade || 1;
                             const totalNeeded = (compositionModal.overrideCount !== undefined ? compositionModal.overrideCount : (compositionModal.product?.ultima_contagem || 0)) * compQty;
                             
-                            const localMatch = prods.find(p => p.sku_principal?.trim().toLowerCase() === compSku.trim().toLowerCase());
+                            const localMatch = prods.find(p => (comp.produto?.id && String(p.id_bling) === String(comp.produto.id)) || (compSku !== 'SEM SKU' && p.sku_principal?.trim().toLowerCase() === compSku.trim().toLowerCase()));
 
                             const handleEditComponentItem = () => {
                               setCompositionModal(prev => ({ ...prev, isOpen: false }));
