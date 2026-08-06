@@ -1155,6 +1155,12 @@ const App: React.FC = () => {
         if (!isDeleted) return false;
       }
 
+      const isComp = p.tipo_bling === 'E' || p.formato_bling === 'E' || !!p.estrutura_bling || (p.nome && (p.nome.toLowerCase().includes('kit') || p.nome.toLowerCase().includes('composição') || p.nome.toLowerCase().includes('composicao')));
+
+      if (filter === 'composition' && !isComp) {
+        return false;
+      }
+
       const extras = (p.extras || "").toLowerCase();
       const codForn = (p.codigo_fornecedor || "").toLowerCase();
       const m = (p.nome || "").toLowerCase().includes(t) || 
@@ -2333,7 +2339,7 @@ const App: React.FC = () => {
                          </select>
                        </>
                      )}
-                     {(search || selStreet || selPos || selLado || filter === 'pending') && (
+                     {(search || selStreet || selPos || selLado || filter === 'pending' || filter === 'composition') && (
                        <button 
                          onClick={() => { setSearch(''); setSelStreet(''); setSelPos(''); setSelLado(''); setFilter('all'); }} 
                          className="flex items-center justify-center gap-1 px-3 py-2 rounded-xl font-black uppercase text-[10px] text-slate-500 hover:bg-slate-100 hover:text-slate-700 transition-colors"
@@ -2347,6 +2353,9 @@ const App: React.FC = () => {
 
                   <div className="flex flex-wrap gap-2">
                      <button onClick={() => { setFilter(filter === 'pending' ? 'all' : 'pending'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-4 py-3 rounded-xl font-black uppercase text-[10px] border-2 ${filter === 'pending' ? 'bg-red-600 text-white border-red-600' : 'bg-white text-slate-600 border-slate-200'}`}>PENDENTES</button>
+                      <button onClick={() => { setFilter(filter === 'composition' ? 'all' : 'composition'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-4 py-3 rounded-xl font-black uppercase text-[10px] border-2 flex items-center justify-center gap-1.5 transition-all ${filter === 'composition' ? 'bg-purple-600 text-white border-purple-600' : 'bg-purple-50 text-purple-800 border-purple-200 hover:bg-purple-100'}`}>
+                        <Icons.Layers size={14} /> COMPOSIÇÕES ({prods.filter(p => p.tipo_bling === 'E' || p.formato_bling === 'E' || !!p.estrutura_bling || (p.nome && (p.nome.toLowerCase().includes('kit') || p.nome.toLowerCase().includes('composição') || p.nome.toLowerCase().includes('composicao')))).length})
+                      </button>
                      {!isTransferMode ? (
                        <button 
                           onClick={() => setIsTransferMode(true)} 
@@ -2486,6 +2495,17 @@ const App: React.FC = () => {
                                      </span>
                                    </div>
                                    
+                                   {(p.tipo_bling === 'E' || p.formato_bling === 'E' || p.nome.toLowerCase().includes('kit') || p.nome.toLowerCase().includes('composição') || p.nome.toLowerCase().includes('composicao')) && (
+                                     <button
+                                       type="button"
+                                       onClick={() => openCompositionCheck(p)}
+                                       className="w-full mb-2 py-2 px-3 bg-purple-50 hover:bg-purple-100 text-purple-900 border border-purple-300 font-black text-[10px] uppercase rounded-xl flex items-center justify-center gap-1.5 transition-all shadow-sm"
+                                       title="Clique para expandir e ver os SKUs que compõem este kit"
+                                     >
+                                       <Icons.Layers size={13} className="text-purple-600 shrink-0" />
+                                       <span>EXPANDIR ITENS DO KIT</span>
+                                     </button>
+                                   )}
                                    <div className="flex flex-wrap gap-2">
                                       {p.nome.startsWith('[EXCLUÍDO]') ? (
                                         <button onClick={() => handleRestoreProduct(p.id)} className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs uppercase rounded-xl flex items-center justify-center gap-2 shadow-md transition-all">
@@ -2594,6 +2614,17 @@ const App: React.FC = () => {
                                  </span>
                                </div>
                                
+                                   {(p.tipo_bling === 'E' || p.formato_bling === 'E' || p.nome.toLowerCase().includes('kit') || p.nome.toLowerCase().includes('composição') || p.nome.toLowerCase().includes('composicao')) && (
+                                     <button
+                                       type="button"
+                                       onClick={() => openCompositionCheck(p)}
+                                       className="w-full mb-2 py-2 px-3 bg-purple-50 hover:bg-purple-100 text-purple-900 border border-purple-300 font-black text-[10px] uppercase rounded-xl flex items-center justify-center gap-1.5 transition-all shadow-sm"
+                                       title="Clique para expandir e ver os SKUs que compõem este kit"
+                                     >
+                                       <Icons.Layers size={13} className="text-purple-600 shrink-0" />
+                                       <span>EXPANDIR ITENS DO KIT</span>
+                                     </button>
+                                   )}
                                <div className="flex flex-wrap gap-2">
                                   {p.nome.startsWith('[EXCLUÍDO]') ? (
                                     <button onClick={() => handleRestoreProduct(p.id)} className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs uppercase rounded-xl flex items-center justify-center gap-2 shadow-md transition-all">
@@ -2849,6 +2880,19 @@ const App: React.FC = () => {
                     
                     const newSku = String(fd.get('s') || '').trim();
                     const newName = String(fd.get('n') || '').trim();
+
+                    const isCompItem = oldItem && (oldItem.tipo_bling === 'E' || oldItem.formato_bling === 'E' || oldItem.nome.toLowerCase().includes('kit') || oldItem.nome.toLowerCase().includes('composição') || oldItem.nome.toLowerCase().includes('composicao'));
+                    if (isCompItem) {
+                      if (oldItem.sku_principal && newSku.toLowerCase() !== oldItem.sku_principal.toLowerCase()) {
+                        showToast("🔒 BLOQUEADO: Não é permitido alterar o SKU de um produto Composto (Kit).");
+                        return;
+                      }
+                      if (oldItem.nome && newName.toLowerCase() !== oldItem.nome.toLowerCase()) {
+                        showToast("🔒 BLOQUEADO: Não é permitido alterar a Descrição de um produto Composto (Kit).");
+                        return;
+                      }
+                    }
+
                     const rawCodForn = fd.get('cod_forn');
                     const newCodForn = rawCodForn !== null ? String(rawCodForn).trim() : (editItem?.codigo_fornecedor || '');
                     const newVinc = String(fd.get('vinc') || '').trim();
@@ -3029,8 +3073,11 @@ const App: React.FC = () => {
                       });
                     }
 
-                    // Sincronizar alterações de SKU, Nome e Código de Fornecedor com o Bling
-                    if (p.id_bling && parseFloat(String(p.id_bling)) > 0) {
+                    // Sincronizar alterações de SKU, Nome e Código de Fornecedor com o Bling (Apenas para produtos simples)
+                    const isCompSave = p.tipo_bling === 'E' || p.formato_bling === 'E' || p.nome.toLowerCase().includes('kit') || p.nome.toLowerCase().includes('composição') || p.nome.toLowerCase().includes('composicao');
+                    if (isCompSave) {
+                      showToast(editItem ? '✅ Posição e dados locais salvos! (Bling: Cadastro do Kit mantido intacto)' : '✅ Cadastrado localmente!');
+                    } else if (p.id_bling && parseFloat(String(p.id_bling)) > 0) {
                       const blingId = Number(p.id_bling);
                       import('./services/bling').then(({ updateBlingProduct }) => {
                         updateBlingProduct(blingId, {
@@ -3062,6 +3109,7 @@ const App: React.FC = () => {
 
                         const sortedInstances = [...sameNameInstances].sort((a,b) => a.id.localeCompare(b.id));
                         const isClone = (editItem && editItem.id !== sortedInstances[0]?.id) || !!clonedProduct;
+                        const isCompItem = !!(editItem && (editItem.tipo_bling === 'E' || editItem.formato_bling === 'E' || editItem.nome.toLowerCase().includes('kit') || editItem.nome.toLowerCase().includes('composição') || editItem.nome.toLowerCase().includes('composicao')));
                         const itemForDate = editItem || (clonedProduct ? (clonedProduct as Product) : null);
                         const countTs = itemForDate ? getProductCountTimestamp(itemForDate, movements) : null;
                         const defaultDateStr = countTs 
@@ -3070,6 +3118,18 @@ const App: React.FC = () => {
                         
                         return (
                           <>
+                             {isCompItem && (
+                               <div className="p-4 mb-4 bg-purple-50 border-2 border-purple-300 rounded-2xl space-y-2 shadow-sm">
+                                 <div className="flex items-center gap-2 text-purple-900 font-black text-xs uppercase">
+                                   <Icons.Layers className="text-purple-600 shrink-0" size={18} />
+                                   <span>🔒 COMPOSIÇÃO (KIT) - CADASTRO BLOQUEADO NO BLING</span>
+                                 </div>
+                                 <p className="text-xs text-purple-900 font-medium leading-relaxed">
+                                   Este item é um <strong>Kit / Produto Composto</strong> no Bling. As alterações de SKU e Descrição foram <strong>bloqueadas</strong> para não corromper o kit e suas fotos no Bling. Você pode alterar a localização (Rua, Posição) e realizar contagens normalmente.
+                                 </p>
+                               </div>
+                             )}
+
                              {diffNameInstances.length > 0 && (
                                <div className="p-4 mb-4 bg-rose-50 border-2 border-rose-300 rounded-2xl space-y-2.5 shadow-sm">
                                  <div className="flex items-center gap-2 text-rose-800 font-black text-xs uppercase">
@@ -3123,20 +3183,20 @@ const App: React.FC = () => {
                              )}
                              <div className="space-y-1">
                                <label className="font-bold text-[10px] uppercase ml-1">Descrição</label>
-                               <input ref={nomeRef} name="n" defaultValue={editItem?.nome || clonedProduct?.nome} readOnly={isClone} placeholder="Ex: Torneira Lavatório" required className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
+                               <input ref={nomeRef} name="n" defaultValue={editItem?.nome || clonedProduct?.nome} readOnly={isClone || isCompItem} placeholder="Ex: Torneira Lavatório" required className={`w-full rounded-xl ${isClone || isCompItem ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
                              </div>
                              <div className="space-y-1">
                                <label className="font-bold text-[10px] uppercase ml-1">Outros SKUs Vinculados (Separados por vírgula)</label>
-                               <input ref={extrasRef} name="vinc" defaultValue={editItem?.extras || clonedProduct?.extras} readOnly={isClone} placeholder="Ex: SKU1, SKU2, SKU3" className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
+                               <input ref={extrasRef} name="vinc" defaultValue={editItem?.extras || clonedProduct?.extras} readOnly={isClone || isCompItem} placeholder="Ex: SKU1, SKU2, SKU3" className={`w-full rounded-xl ${isClone || isCompItem ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
                               </div>
                               <div className="space-y-1">
                                 <label className="font-bold text-[10px] uppercase ml-1">Código do Fornecedor (SKU Antigo)</label>
-                                <input ref={codigoFornecedorRef} name="cod_forn" defaultValue={editItem?.codigo_fornecedor || clonedProduct?.codigo_fornecedor || ''} readOnly={isClone} placeholder="Ex: FORN-1234" className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
+                                <input ref={codigoFornecedorRef} name="cod_forn" defaultValue={editItem?.codigo_fornecedor || clonedProduct?.codigo_fornecedor || ''} readOnly={isClone || isCompItem} placeholder="Ex: FORN-1234" className={`w-full rounded-xl ${isClone || isCompItem ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
                              </div>
                              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                                 <div className="space-y-1">
-                                  <div className="flex justify-between items-center"><label className="font-bold text-[10px] uppercase ml-1">Código SKU</label>{!isClone && (<button type="button" onClick={handleGenerateSingleSkuInForm} disabled={generatingSkuInForm} className="text-[10px] font-black uppercase text-indigo-600 hover:text-indigo-800 flex items-center gap-1 bg-indigo-50 px-2 py-0.5 rounded-lg border border-indigo-200 transition-all hover:bg-indigo-100">{generatingSkuInForm ? (<><Icons.RefreshCw className="animate-spin" size={12} /> Gerando...</>) : (<><Icons.Sparkles size={12} className="text-indigo-500" /> Gerar SKU (IA)</>)}</button>)}</div>
-                                  <input ref={skuRef} name="s" defaultValue={editItem?.sku_principal || clonedProduct?.sku_principal} readOnly={isClone} placeholder="Código" required className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
+                                  <div className="flex justify-between items-center"><label className="font-bold text-[10px] uppercase ml-1">Código SKU</label>{!isClone && !isCompItem && (<button type="button" onClick={handleGenerateSingleSkuInForm} disabled={generatingSkuInForm} className="text-[10px] font-black uppercase text-indigo-600 hover:text-indigo-800 flex items-center gap-1 bg-indigo-50 px-2 py-0.5 rounded-lg border border-indigo-200 transition-all hover:bg-indigo-100">{generatingSkuInForm ? (<><Icons.RefreshCw className="animate-spin" size={12} /> Gerando...</>) : (<><Icons.Sparkles size={12} className="text-indigo-500" /> Gerar SKU (IA)</>)}</button>)}</div>
+                                  <input ref={skuRef} name="s" defaultValue={editItem?.sku_principal || clonedProduct?.sku_principal} readOnly={isClone || isCompItem} placeholder="Código" required className={`w-full rounded-xl ${isClone || isCompItem ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
                                 </div>
                                 <div className="space-y-1">
                                   <label className="font-bold text-[10px] uppercase ml-1">Link da Imagem</label>
@@ -4124,6 +4184,11 @@ const App: React.FC = () => {
                               <td className="py-3 px-4">
                                 <div className="flex flex-col gap-1">
                                   <span className="font-black text-sm text-slate-800">{p.sku_principal}</span>
+                                  {(p.tipo_bling === 'E' || p.formato_bling === 'E' || !!p.estrutura_bling || (p.nome && (p.nome.toLowerCase().includes('kit') || p.nome.toLowerCase().includes('composição') || p.nome.toLowerCase().includes('composicao')))) && (
+                                    <span className="text-[9px] font-black text-purple-700 bg-purple-100 border border-purple-300 px-2 py-0.5 rounded-md w-fit flex items-center gap-1">
+                                      <Icons.Layers size={10} className="text-purple-600" /> COMPOSIÇÃO (KIT)
+                                    </span>
+                                  )}
                                   {skuConflictMap.has((p.sku_principal || '').trim().toLowerCase()) && (
                                     <span className="text-[9px] font-black text-rose-700 bg-rose-100 border border-rose-300 px-2 py-0.5 rounded-md w-fit flex items-center gap-1">
                                       <Icons.AlertTriangle size={10} className="text-rose-600" /> SKU Duplicado (Nome Dif.)
@@ -4336,7 +4401,7 @@ const App: React.FC = () => {
                       </div>
 
                       {compositionModal.components.length > 0 ? (
-                        <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                        <div className="space-y-2 max-h-72 overflow-y-auto pr-1 custom-scrollbar">
                           {compositionModal.components.map((comp: any, idx: number) => {
                             const compSku = comp.produto?.codigo || 'N/A';
                             const compName = comp.produto?.nome || 'Componente';
@@ -4345,52 +4410,102 @@ const App: React.FC = () => {
                             
                             const localMatch = prods.find(p => p.sku_principal?.trim().toLowerCase() === compSku.trim().toLowerCase());
 
+                            const handleEditComponentItem = () => {
+                              setCompositionModal(prev => ({ ...prev, isOpen: false }));
+                              if (localMatch) {
+                                setEditItem(localMatch);
+                                setClonedProduct(null);
+                                setShowProdModal(true);
+                                showToast(`✏️ Abrindo edição do item do kit: ${localMatch.sku_principal}`);
+                              } else {
+                                const tempItem: Product = {
+                                  id: 'new_comp_' + Date.now(),
+                                  sku_principal: compSku,
+                                  nome: compName,
+                                  id_bling: String(comp.produto?.id || ''),
+                                  estoque_bling: 0,
+                                  ultima_contagem: 0,
+                                  id_rua: '',
+                                  numero: 0,
+                                  nivel: 1,
+                                  lado: '',
+                                  extras: '',
+                                  codigo_fornecedor: ''
+                                };
+                                setEditItem(tempItem);
+                                setClonedProduct(null);
+                                setShowProdModal(true);
+                                showToast(`📝 Abrindo formulário para cadastrar localização do item: ${compSku}`);
+                              }
+                            };
+
                             return (
-                              <div key={idx} className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex items-center justify-between gap-3 hover:bg-slate-100/80 transition-all">
+                              <div key={idx} className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-purple-50/50 hover:border-purple-200 transition-all">
                                 <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-2 mb-0.5">
-                                    <span className="text-[10px] font-mono font-black text-indigo-700 bg-indigo-100/70 px-1.5 py-0.5 rounded border border-indigo-200">
-                                      {compSku}
-                                    </span>
-                                    <span className="text-[10px] font-bold text-slate-500 bg-slate-200/70 px-1.5 py-0.5 rounded">
+                                  <div className="flex flex-wrap items-center gap-2 mb-1">
+                                    <button
+                                      type="button"
+                                      onClick={handleEditComponentItem}
+                                      title="Clique para editar este item individual no estoque"
+                                      className="text-[11px] font-mono font-black text-indigo-700 bg-indigo-100 hover:bg-indigo-200 px-2 py-0.5 rounded-lg border border-indigo-300 flex items-center gap-1 transition-all"
+                                    >
+                                      <Icons.Pencil size={11} className="text-indigo-600" />
+                                      SKU: {compSku}
+                                    </button>
+                                    <span className="text-[10px] font-bold text-slate-600 bg-slate-200/80 px-2 py-0.5 rounded-lg">
                                       {compQty} un por Kit
                                     </span>
                                   </div>
-                                  <p className="text-xs font-bold text-slate-800 truncate">{compName}</p>
+                                  <p className="text-xs font-bold text-slate-800 line-clamp-1">{compName}</p>
                                   {localMatch ? (
-                                    <p className="text-[10px] text-emerald-600 font-semibold mt-0.5 flex items-center gap-1">
-                                      <Icons.CheckCircle2 size={10} /> Localizado na Rua {localMatch.id_rua || 'N/A'} (Estoque Atual: {localMatch.estoque_bling || 0})
+                                    <p className="text-[10px] text-emerald-700 font-semibold mt-0.5 flex items-center gap-1">
+                                      <Icons.CheckCircle2 size={11} className="text-emerald-600 shrink-0" />
+                                      Localizado na Rua {streets.find(s => String(s.id) === String(localMatch.id_rua))?.nome || localMatch.id_rua || 'N/A'} - P{localMatch.numero} / N{localMatch.nivel} (Estoque: {localMatch.estoque_bling || 0})
                                     </p>
                                   ) : (
-                                    <p className="text-[10px] text-amber-600 font-semibold mt-0.5">
-                                      ⚠️ Item não mapeado no cadastro local de endereçamento
+                                    <p className="text-[10px] text-amber-700 font-semibold mt-0.5 flex items-center gap-1">
+                                      <Icons.AlertCircle size={11} className="text-amber-600 shrink-0" />
+                                      Não cadastrado localmente &bull; Clique para cadastrar no mapa
                                     </p>
                                   )}
                                 </div>
 
-                                <button
-                                  onClick={async () => {
-                                    if (localMatch) {
-                                      await handleSyncItemBling(localMatch, totalNeeded, true);
-                                    } else if (comp.produto?.id) {
-                                      try {
-                                        const { fetchBlingDeposits, postBlingStock } = await import('./services/bling');
-                                        const depositos = await fetchBlingDeposits();
-                                        const targetDep = depositos.find((d: any) => d.descricao?.toLowerCase().includes("marcilio")) || depositos[0];
-                                        if (targetDep) {
-                                          await postBlingStock(comp.produto.id, targetDep.id, totalNeeded, `Componente do kit ${compositionModal.product?.sku_principal}`);
-                                          showToast(`✅ Estoque de ${compName} enviado para o Bling (${totalNeeded} un)!`);
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={handleEditComponentItem}
+                                    className="px-3 py-2 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-black text-[10px] uppercase rounded-xl flex items-center gap-1 transition-all shadow-sm"
+                                    title="Editar cadastro / localização deste item real"
+                                  >
+                                    <Icons.Pencil size={12} className="text-indigo-600" />
+                                    Editar Item
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      if (localMatch) {
+                                        await handleSyncItemBling(localMatch, totalNeeded, true);
+                                      } else if (comp.produto?.id) {
+                                        try {
+                                          const { fetchBlingDeposits, postBlingStock } = await import('./services/bling');
+                                          const depositos = await fetchBlingDeposits();
+                                          const targetDep = depositos.find((d: any) => d.descricao?.toLowerCase().includes("marcilio")) || depositos[0];
+                                          if (targetDep) {
+                                            await postBlingStock(comp.produto.id, targetDep.id, totalNeeded, `Componente do kit ${compositionModal.product?.sku_principal}`);
+                                            showToast(`✅ Estoque de ${compName} enviado para o Bling (${totalNeeded} un)!`);
+                                          }
+                                        } catch (err: any) {
+                                          showToast(`Erro ao atualizar componente: ${err.message}`);
                                         }
-                                      } catch (err: any) {
-                                        showToast(`Erro ao atualizar componente: ${err.message}`);
                                       }
-                                    }
-                                  }}
-                                  className="px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-black text-[11px] uppercase rounded-lg flex items-center gap-1.5 shadow-sm transition-all flex-shrink-0"
-                                >
-                                  <Icons.Send size={12} />
-                                  Lançar {totalNeeded} un
-                                </button>
+                                    }}
+                                    className="px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-black text-[10px] uppercase rounded-xl flex items-center gap-1.5 shadow-sm transition-all"
+                                  >
+                                    <Icons.Send size={12} />
+                                    Lançar {totalNeeded} un
+                                  </button>
+                                </div>
                               </div>
                             );
                           })}

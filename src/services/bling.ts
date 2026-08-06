@@ -308,7 +308,7 @@ export const updateBlingProduct = async (produtoId: number, data: { codigo?: str
     const token = await refreshTokenIfNeeded();
     if (!token) throw new Error("Não autorizado. Conecte com o Bling na aba Integrações.");
 
-    // Buscar dados atuais do produto no Bling para preservar preço, unidade, custo, categoria, etc.
+    // Buscar dados atuais do produto no Bling para preservar preço, unidade, foto (mídia), estrutura, etc.
     let existingProduct: any = null;
     try {
         const getRes = await fetch(`${BLING_API_BASE}/produtos/${produtoId}`, {
@@ -320,6 +320,28 @@ export const updateBlingProduct = async (produtoId: number, data: { codigo?: str
         }
     } catch (e) {
         console.warn("Não foi possível carregar dados prévios do produto no Bling:", e);
+    }
+
+    // BLOQUEIO RIGOROSO DE COMPOSIÇÃO (KITS): Se o produto for Composição/Kit no Bling, bloqueia qualquer alteração no cadastro do Bling
+    const isComposition = existingProduct?.tipo === 'E' || 
+                          existingProduct?.formato === 'E' || 
+                          (existingProduct?.estrutura && existingProduct?.estrutura?.componentes && existingProduct?.estrutura?.componentes?.length > 0);
+
+    if (isComposition) {
+        throw new Error("🔒 CADASTRO BLOQUEADO: Este produto é uma COMPOSIÇÃO (Kit) no Bling. Alterações de SKU ou Nome foram bloqueadas para proteger a estrutura e fotos do kit.");
+    }
+
+    // Verificar se o nome ou o código (SKU) realmente mudaram no Bling
+    const nameChanged = data.nome && existingProduct?.nome && data.nome.trim() !== existingProduct.nome.trim();
+    const codeChanged = data.codigo && existingProduct?.codigo && data.codigo.trim() !== existingProduct.codigo.trim();
+
+    // Se o produto já existe no Bling e nem o nome nem o código mudaram, não chamamos o PUT no cadastro do produto
+    // Apenas vinculamos o código do fornecedor se necessário
+    if (existingProduct && !nameChanged && !codeChanged) {
+        if (data.codigo_fornecedor && data.codigo_fornecedor.trim()) {
+            await linkBlingSupplierCode(produtoId, data.codigo_fornecedor);
+        }
+        return existingProduct;
     }
 
     const payload: any = {
@@ -343,6 +365,28 @@ export const updateBlingProduct = async (produtoId: number, data: { codigo?: str
         }
         if (existingProduct.unidade) payload.unidade = existingProduct.unidade;
         if (existingProduct.categoria?.id) payload.categoria = { id: existingProduct.categoria.id };
+
+        // PRESERVAR MÍDIA / IMAGENS / FOTOS PARA NÃO APAGAR DO BLING
+        if (existingProduct.midia) payload.midia = existingProduct.midia;
+
+        // PRESERVAR ESTRUTURA / COMPONENTES (KITS)
+        if (existingProduct.estrutura) payload.estrutura = existingProduct.estrutura;
+
+        // PRESERVAR OUTRAS INFORMAÇÕES IMPORTANTES DO CADASTRO
+        if (existingProduct.marca) payload.marca = existingProduct.marca;
+        if (existingProduct.descricaoCurta) payload.descricaoCurta = existingProduct.descricaoCurta;
+        if (existingProduct.descricaoComplementar) payload.descricaoComplementar = existingProduct.descricaoComplementar;
+        if (existingProduct.observacoes) payload.observacoes = existingProduct.observacoes;
+        if (existingProduct.pesoLiq !== undefined && existingProduct.pesoLiq !== null) payload.pesoLiq = existingProduct.pesoLiq;
+        if (existingProduct.pesoBruto !== undefined && existingProduct.pesoBruto !== null) payload.pesoBruto = existingProduct.pesoBruto;
+        if (existingProduct.volumes !== undefined && existingProduct.volumes !== null) payload.volumes = existingProduct.volumes;
+        if (existingProduct.gtin) payload.gtin = existingProduct.gtin;
+        if (existingProduct.gtinEmbalagem) payload.gtinEmbalagem = existingProduct.gtinEmbalagem;
+        if (existingProduct.dimensoes) payload.dimensoes = existingProduct.dimensoes;
+        if (existingProduct.linhaProduto?.id) payload.linhaProduto = { id: existingProduct.linhaProduto.id };
+        if (existingProduct.condicao !== undefined && existingProduct.condicao !== null) payload.condicao = existingProduct.condicao;
+        if (existingProduct.freteGratis !== undefined) payload.freteGratis = existingProduct.freteGratis;
+        if (existingProduct.linkExterno) payload.linkExterno = existingProduct.linkExterno;
     }
 
     const res = await fetch(`${BLING_API_BASE}/produtos/${produtoId}`, {
