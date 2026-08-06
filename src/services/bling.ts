@@ -178,6 +178,27 @@ export const fetchBlingDeposits = async () => {
     return json.data || [];
 }
 
+export const fetchBlingProductDetail = async (produtoId: number) => {
+    const token = await refreshTokenIfNeeded();
+    if (!token) throw new Error("Não autorizado. Conecte com o Bling na aba Integrações.");
+
+    const res = await fetch(`${BLING_API_BASE}/produtos/${produtoId}`, {
+        headers: {
+            'Authorization': `Bearer ${token}`
+        }
+    });
+
+    if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`Erro ao buscar produto no Bling (${res.status}): ${text.slice(0, 100)}`);
+    }
+
+    const json = await res.json();
+    if (json.error) throw new Error(json.error.description || "Erro ao buscar detalhes do produto no Bling");
+
+    return json.data;
+}
+
 export const postBlingStock = async (produtoId: number, depositoId: number, quantidade: number, observacoes?: string) => {
     const token = await refreshTokenIfNeeded();
     if (!token) throw new Error("Não autorizado. Conecte com o Bling na aba Integrações.");

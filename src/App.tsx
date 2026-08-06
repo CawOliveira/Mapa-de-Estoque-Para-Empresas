@@ -146,11 +146,100 @@ const App: React.FC = () => {
   const [syncProgress, setSyncProgress] = useState('');
   const [syncingItemId, setSyncingItemId] = useState<string | null>(null);
 
-  const handleSyncItemBling = async (p: Product, overrideCount?: number) => {
+  const [compositionModal, setCompositionModal] = useState<{
+    isOpen: boolean;
+    product: Product | null;
+    overrideCount?: number;
+    loading: boolean;
+    isComposition: boolean;
+    detail: any | null;
+    components: any[];
+    error: string | null;
+  }>({
+    isOpen: false,
+    product: null,
+    overrideCount: undefined,
+    loading: false,
+    isComposition: false,
+    detail: null,
+    components: [],
+    error: null
+  });
+
+  const openCompositionCheck = async (p: Product, overrideCount?: number) => {
+    setCompositionModal({
+      isOpen: true,
+      product: p,
+      overrideCount,
+      loading: true,
+      isComposition: false,
+      detail: null,
+      components: [],
+      error: null
+    });
+
+    try {
+      const { fetchBlingProductDetail } = await import('./services/bling');
+      const detail = await fetchBlingProductDetail(Number(p.id_bling));
+      
+      const isComp = detail?.tipo === 'E' || 
+                     detail?.formato === 'E' || 
+                     (detail?.estrutura && detail?.estrutura?.componentes && detail?.estrutura?.componentes?.length > 0);
+
+      const comps = detail?.estrutura?.componentes || [];
+
+      if (isComp) {
+        setProds(prev => prev.map(item => item.id_bling === p.id_bling ? { ...item, tipo_bling: 'E', formato_bling: 'E' } : item));
+      }
+
+      setCompositionModal({
+        isOpen: true,
+        product: p,
+        overrideCount,
+        loading: false,
+        isComposition: isComp,
+        detail,
+        components: comps,
+        error: null
+      });
+    } catch (err: any) {
+      console.warn("Erro ao buscar detalhes da composição no Bling:", err);
+      const isNameComp = p.tipo_bling === 'E' || 
+                         p.nome.toLowerCase().includes('kit') || 
+                         p.nome.toLowerCase().includes('composição') || 
+                         p.nome.toLowerCase().includes('composicao');
+
+      setCompositionModal({
+        isOpen: true,
+        product: p,
+        overrideCount,
+        loading: false,
+        isComposition: isNameComp,
+        detail: null,
+        components: [],
+        error: err?.message || 'Não foi possível buscar a estrutura da composição no Bling'
+      });
+    }
+  };
+
+  const handleSyncItemBling = async (p: Product, overrideCount?: number, bypassCompositionCheck?: boolean) => {
       if (!p.id_bling) {
           showToast("Este produto não possui ID do Bling.");
           return;
       }
+
+      const isSuspectedComposition = p.tipo_bling === 'E' || 
+                                     p.formato_bling === 'E' || 
+                                     p.nome.toLowerCase().includes('kit') || 
+                                     p.nome.toLowerCase().includes('composição') || 
+                                     p.nome.toLowerCase().includes('composicao');
+
+      if (!bypassCompositionCheck) {
+        openCompositionCheck(p, overrideCount);
+        return;
+      }
+
+      setCompositionModal(prev => ({ ...prev, isOpen: false }));
       
       const allInstances = prods.filter(prod => prod.sku_principal === p.sku_principal && !prod.nome.startsWith('[EXCLUÍDO]'));
       let newCount = overrideCount !== undefined && !isNaN(overrideCount) ? overrideCount : (p.ultima_contagem || 0);
@@ -1930,7 +2019,7 @@ const App: React.FC = () => {
                      <p className="text-[10px] font-bold text-slate-500 uppercase mt-1">Total de Ruas</p>
                   </div>
                   {skuConflictMap.size > 0 && (
-                     <div onClick={() => { setSearch('conflito'); setView('search'); setActiveTab('tabela'); }} className="card-neo p-6 md:p-8 bg-rose-50 border-rose-300 cursor-pointer hover:bg-rose-100 transition-all">
+                     <div onClick={() => { setSearch('conflito'); setView('search'); }} className="card-neo p-6 md:p-8 bg-rose-50 border-rose-300 cursor-pointer hover:bg-rose-100 transition-all">
                         <div className="flex items-center justify-between">
                            <p className="text-3xl md:text-4xl font-black text-rose-700">{skuConflictMap.size}</p>
                            <Icons.AlertTriangle className="text-rose-600 animate-bounce" size={24} />
@@ -2196,7 +2285,7 @@ const App: React.FC = () => {
                      </div>
                    </div>
                    <button 
-                     onClick={() => { setSearch('conflito'); setActiveTab('tabela'); }}
+                     onClick={() => { setSearch('conflito'); }}
                      className="px-4 py-2 bg-rose-600 text-white text-xs font-black rounded-xl uppercase hover:bg-rose-700 transition-all shrink-0 shadow-sm flex items-center gap-1.5"
                    >
                      <Icons.Search size={14} /> Filtrar Conflitos ({skuConflictMap.size})
@@ -2347,6 +2436,11 @@ const App: React.FC = () => {
                                    <h4 className="font-black text-xs md:text-sm uppercase line-clamp-2 h-9 leading-tight mb-2">{p.nome}</h4>
                                    <div className="flex flex-wrap gap-1 items-center">
                                       <span className="text-[9px] font-black text-indigo-700 bg-indigo-50 px-2 py-1 rounded border border-indigo-200">{formatSKU(p.sku_principal)}</span>
+                                      {(p.tipo_bling === 'E' || p.formato_bling === 'E' || p.nome.toLowerCase().includes('kit') || p.nome.toLowerCase().includes('composição') || p.nome.toLowerCase().includes('composicao')) && (
+                                        <span className="text-[9px] font-black text-purple-700 bg-purple-100 px-2 py-0.5 rounded border border-purple-300 flex items-center gap-1" title="Anúncio com Composição (Kit) no Bling">
+                                          <Icons.Layers size={10} className="text-purple-600" /> COMPOSIÇÃO (KIT)
+                                        </span>
+                                      )}
                                       {skuConflictMap.has((p.sku_principal || '').trim().toLowerCase()) && (
                                         <span className="text-[9px] font-black text-rose-700 bg-rose-100 px-2 py-0.5 rounded border border-rose-300 flex items-center gap-1" title="Atenção: Este SKU está sendo usado por outro produto com nome diferente!">
                                           <Icons.AlertTriangle size={10} className="text-rose-600" /> SKU DUPLICADO
@@ -2448,6 +2542,11 @@ const App: React.FC = () => {
                                <h4 className="font-black text-xs md:text-sm uppercase line-clamp-2 h-9 leading-tight mb-2">{p.nome}</h4>
                                <div className="flex flex-wrap gap-1 items-center">
                                   <span className="text-[9px] font-black text-indigo-700 bg-indigo-50 px-2 py-1 rounded border border-indigo-200">{formatSKU(p.sku_principal)}</span>
+                                  {(p.tipo_bling === 'E' || p.formato_bling === 'E' || p.nome.toLowerCase().includes('kit') || p.nome.toLowerCase().includes('composição') || p.nome.toLowerCase().includes('composicao')) && (
+                                    <span className="text-[9px] font-black text-purple-700 bg-purple-100 px-2 py-0.5 rounded border border-purple-300 flex items-center gap-1" title="Anúncio com Composição (Kit) no Bling">
+                                      <Icons.Layers size={10} className="text-purple-600" /> COMPOSIÇÃO (KIT)
+                                    </span>
+                                  )}
                                   {skuConflictMap.has((p.sku_principal || '').trim().toLowerCase()) && (
                                     <span className="text-[9px] font-black text-rose-700 bg-rose-100 px-2 py-0.5 rounded border border-rose-300 flex items-center gap-1" title="Atenção: Este SKU está sendo usado por outro produto com nome diferente!">
                                       <Icons.AlertTriangle size={10} className="text-rose-600" /> SKU DUPLICADO
@@ -4171,6 +4270,198 @@ const App: React.FC = () => {
               onClose={() => setShowSkuGeneratorModal(false)}
               onApplySKUs={handleApplyBulkSKUs}
             />
+          )}
+
+          {compositionModal.isOpen && compositionModal.product && (
+            <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[350] flex items-center justify-center p-4 overflow-y-auto animate-fade-in">
+              <div className="bg-white rounded-3xl w-full max-w-2xl overflow-hidden shadow-2xl border border-slate-100 flex flex-col max-h-[90vh]">
+                <div className="bg-gradient-to-r from-purple-700 to-indigo-700 text-white p-6 relative">
+                  <button 
+                    onClick={() => setCompositionModal(prev => ({ ...prev, isOpen: false }))}
+                    className="absolute top-5 right-5 w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-white transition-all"
+                  >
+                    <Icons.X size={18} />
+                  </button>
+                  <div className="flex items-center gap-3 mb-2">
+                    <div className="w-10 h-10 rounded-xl bg-white/20 flex items-center justify-center backdrop-blur-md">
+                      <Icons.Layers size={22} className="text-purple-100" />
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-black uppercase tracking-widest text-purple-200 bg-purple-900/40 px-2 py-0.5 rounded border border-purple-400/30">
+                        Anúncio Composto / Kit Bling
+                      </span>
+                      <h3 className="text-xl font-black tracking-tight leading-tight mt-0.5">
+                        Alerta de Composição de Produto
+                      </h3>
+                    </div>
+                  </div>
+                  <p className="text-xs text-purple-100/90 font-medium">
+                    {compositionModal.product.nome} &bull; SKU: <span className="font-mono font-bold bg-white/10 px-1.5 py-0.5 rounded">{compositionModal.product.sku_principal}</span>
+                  </p>
+                </div>
+
+                <div className="p-6 space-y-5 overflow-y-auto flex-1">
+                  <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-amber-900 text-xs space-y-2">
+                    <div className="flex items-center gap-2 font-black uppercase tracking-wider text-amber-800">
+                      <Icons.AlertTriangle size={16} className="text-amber-600 flex-shrink-0" />
+                      ⚠️ Atenção ao Alterar Anúncio com Composição
+                    </div>
+                    <p className="leading-relaxed font-medium">
+                      Este item é uma <strong>Composição (Kit / Produto Estruturado)</strong> no Bling. Alterar o estoque diretamente na composição pode causar falhas no Bling ou manter desatualizado o estoque dos produtos individuais que compõem este kit.
+                    </p>
+                    <p className="font-semibold text-amber-800">
+                      Você pode mapear e atualizar os componentes abaixo ou prosseguir enviando o saldo no anúncio composto.
+                    </p>
+                  </div>
+
+                  {compositionModal.loading ? (
+                    <div className="py-8 text-center space-y-3">
+                      <Icons.Loader2 size={32} className="animate-spin text-purple-600 mx-auto" />
+                      <p className="text-sm font-bold text-slate-600">
+                        Consultando estrutura e componentes da composição no Bling...
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      <div className="flex items-center justify-between">
+                        <h4 className="text-xs font-black uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
+                          <Icons.Package size={14} className="text-purple-600" />
+                          Componentes Mapeados no Bling ({compositionModal.components.length})
+                        </h4>
+                        {compositionModal.overrideCount !== undefined && (
+                          <span className="text-xs font-black text-indigo-700 bg-indigo-50 px-2.5 py-1 rounded-lg border border-indigo-200">
+                            Contagem Solicitada: {compositionModal.overrideCount} Kits
+                          </span>
+                        )}
+                      </div>
+
+                      {compositionModal.components.length > 0 ? (
+                        <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                          {compositionModal.components.map((comp: any, idx: number) => {
+                            const compSku = comp.produto?.codigo || 'N/A';
+                            const compName = comp.produto?.nome || 'Componente';
+                            const compQty = comp.quantidade || 1;
+                            const totalNeeded = (compositionModal.overrideCount !== undefined ? compositionModal.overrideCount : (compositionModal.product?.ultima_contagem || 0)) * compQty;
+                            
+                            const localMatch = prods.find(p => p.sku_principal?.trim().toLowerCase() === compSku.trim().toLowerCase());
+
+                            return (
+                              <div key={idx} className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex items-center justify-between gap-3 hover:bg-slate-100/80 transition-all">
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-2 mb-0.5">
+                                    <span className="text-[10px] font-mono font-black text-indigo-700 bg-indigo-100/70 px-1.5 py-0.5 rounded border border-indigo-200">
+                                      {compSku}
+                                    </span>
+                                    <span className="text-[10px] font-bold text-slate-500 bg-slate-200/70 px-1.5 py-0.5 rounded">
+                                      {compQty} un por Kit
+                                    </span>
+                                  </div>
+                                  <p className="text-xs font-bold text-slate-800 truncate">{compName}</p>
+                                  {localMatch ? (
+                                    <p className="text-[10px] text-emerald-600 font-semibold mt-0.5 flex items-center gap-1">
+                                      <Icons.CheckCircle2 size={10} /> Localizado na Rua {localMatch.id_rua || 'N/A'} (Estoque Atual: {localMatch.estoque_bling || 0})
+                                    </p>
+                                  ) : (
+                                    <p className="text-[10px] text-amber-600 font-semibold mt-0.5">
+                                      ⚠️ Item não mapeado no cadastro local de endereçamento
+                                    </p>
+                                  )}
+                                </div>
+
+                                <button
+                                  onClick={async () => {
+                                    if (localMatch) {
+                                      await handleSyncItemBling(localMatch, totalNeeded, true);
+                                    } else if (comp.produto?.id) {
+                                      try {
+                                        const { fetchBlingDeposits, postBlingStock } = await import('./services/bling');
+                                        const depositos = await fetchBlingDeposits();
+                                        const targetDep = depositos.find((d: any) => d.descricao?.toLowerCase().includes("marcilio")) || depositos[0];
+                                        if (targetDep) {
+                                          await postBlingStock(comp.produto.id, targetDep.id, totalNeeded, `Componente do kit ${compositionModal.product?.sku_principal}`);
+                                          showToast(`✅ Estoque de ${compName} enviado para o Bling (${totalNeeded} un)!`);
+                                        }
+                                      } catch (err: any) {
+                                        showToast(`Erro ao atualizar componente: ${err.message}`);
+                                      }
+                                    }
+                                  }}
+                                  className="px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-black text-[11px] uppercase rounded-lg flex items-center gap-1.5 shadow-sm transition-all flex-shrink-0"
+                                >
+                                  <Icons.Send size={12} />
+                                  Lançar {totalNeeded} un
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 text-center text-xs text-slate-500 font-medium">
+                          Nenhum componente foi retornado automaticamente pelo Bling para esta composição.
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="bg-slate-50 border-t border-slate-200 p-4 flex flex-col sm:flex-row gap-2 justify-end">
+                  <button
+                    onClick={() => setCompositionModal(prev => ({ ...prev, isOpen: false }))}
+                    className="px-4 py-2.5 bg-slate-200 hover:bg-slate-300 text-slate-700 font-black text-xs uppercase rounded-xl transition-all"
+                  >
+                    Cancelar
+                  </button>
+
+                  {compositionModal.components.length > 0 && (
+                    <button
+                      onClick={async () => {
+                        let successCount = 0;
+                        const kitQty = compositionModal.overrideCount !== undefined ? compositionModal.overrideCount : (compositionModal.product?.ultima_contagem || 0);
+                        for (const comp of compositionModal.components) {
+                          const compSku = comp.produto?.codigo;
+                          const compQty = comp.quantidade || 1;
+                          const totalNeeded = kitQty * compQty;
+                          const localMatch = prods.find(p => p.sku_principal?.trim().toLowerCase() === compSku?.trim().toLowerCase());
+                          
+                          if (localMatch) {
+                            await handleSyncItemBling(localMatch, totalNeeded, true);
+                            successCount++;
+                          } else if (comp.produto?.id) {
+                            try {
+                              const { fetchBlingDeposits, postBlingStock } = await import('./services/bling');
+                              const depositos = await fetchBlingDeposits();
+                              const targetDep = depositos.find((d: any) => d.descricao?.toLowerCase().includes("marcilio")) || depositos[0];
+                              if (targetDep) {
+                                await postBlingStock(comp.produto.id, targetDep.id, totalNeeded, `Componente do kit ${compositionModal.product?.sku_principal}`);
+                                successCount++;
+                              }
+                            } catch (err) {}
+                          }
+                        }
+                        showToast(`✅ Atualizados ${successCount} componentes da composição!`);
+                        setCompositionModal(prev => ({ ...prev, isOpen: false }));
+                      }}
+                      className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs uppercase rounded-xl flex items-center justify-center gap-2 shadow-md transition-all"
+                    >
+                      <Icons.PackageCheck size={16} />
+                      Atualizar Todos os Componentes ({compositionModal.components.length})
+                    </button>
+                  )}
+
+                  <button
+                    onClick={() => {
+                      if (compositionModal.product) {
+                        handleSyncItemBling(compositionModal.product, compositionModal.overrideCount, true);
+                      }
+                    }}
+                    className="px-4 py-2.5 bg-purple-700 hover:bg-purple-800 text-white font-black text-xs uppercase rounded-xl flex items-center justify-center gap-2 shadow-md transition-all"
+                  >
+                    <Icons.Send size={16} />
+                    Enviar no Kit (Item Composto)
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
 
           {confirmDialog.isOpen && (

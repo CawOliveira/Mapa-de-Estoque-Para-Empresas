@@ -8,11 +8,14 @@ export interface Product {
   numero: number;
   nivel: number;
   lado: string;
-  image_url: string;
+  image_url?: string;
   ultima_contagem?: number;
   data_ultima_contagem?: number | string;
   id_bling?: string;
   estoque_bling?: number;
+  tipo_bling?: string;
+  formato_bling?: string;
+  estrutura_bling?: any;
 }
 
 export interface User {
