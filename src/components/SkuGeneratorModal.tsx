@@ -25,11 +25,11 @@ export const SkuGeneratorModal: React.FC<SkuGeneratorModalProps> = ({
 
   // Per-item or global 'isOriginal' selection state
   const [isOriginalMap, setIsOriginalMap] = useState<Record<string, boolean>>({});
-  const [isGlobalOriginal, setIsGlobalOriginal] = useState(false);
+  const [isGlobalOriginal, setIsGlobalOriginal] = useState(true);
 
   // Sandbox state
   const [sandboxInput, setSandboxInput] = useState('Kit Instalação Vaso Ligação Cromada Metal + Anel + Parafusos');
-  const [sandboxIsOriginal, setSandboxIsOriginal] = useState(false);
+  const [sandboxIsOriginal, setSandboxIsOriginal] = useState(true);
   const [sandboxOutput, setSandboxOutput] = useState<{ sku: string; oldSku: string } | null>(null);
   const [sandboxLoading, setSandboxLoading] = useState(false);
 

@@ -35,7 +35,7 @@ REGRAS DE NEGÓCIO PARA TIPOS DE PRODUTOS:
   * Se os itens do kit forem genéricos/flutuantes, finalize com -GEN. Se for ORIGINAL, NÃO use -GEN.`;
 
 // Fallback rule-based SKU generator if Gemini AI is unavailable
-export function generateLocalFallbackSKU(productName: string, isOriginal: boolean = false): string {
+export function generateLocalFallbackSKU(productName: string, isOriginal: boolean = true): string {
   if (!productName) return isOriginal ? "PROD-ORIG" : "PROD-GEN";
 
   const normalize = (str: string) =>
@@ -148,7 +148,7 @@ export function generateLocalFallbackSKU(productName: string, isOriginal: boolea
   return parts.join("-");
 }
 
-export async function generateStandardizedSKU(productName: string, isOriginal: boolean = false): Promise<string> {
+export async function generateStandardizedSKU(productName: string, isOriginal: boolean = true): Promise<string> {
   const apiKey = getApiKey();
   if (!apiKey) {
     return generateLocalFallbackSKU(productName, isOriginal);
@@ -215,7 +215,7 @@ export async function generateBatchSKUs(
   
   if (!apiKey) {
     return products.map(p => {
-      const isOrig = p.isOriginal !== undefined ? p.isOriginal : (globalIsOriginal ?? false);
+      const isOrig = p.isOriginal !== undefined ? p.isOriginal : (globalIsOriginal ?? true);
       return {
         id: p.id,
         nome: p.nome,
@@ -230,7 +230,7 @@ export async function generateBatchSKUs(
   try {
     const ai = new GoogleGenAI({ apiKey });
     const inputList = products.map((p, idx) => {
-      const isOrig = p.isOriginal !== undefined ? p.isOriginal : (globalIsOriginal ?? false);
+      const isOrig = p.isOriginal !== undefined ? p.isOriginal : (globalIsOriginal ?? true);
       return `Item ${idx + 1} (ID: ${p.id}) [É ORIGINAL: ${isOrig ? 'SIM - SEM SUFIXO -GEN' : 'NÃO - USAR -GEN'}]: "${p.nome}"`;
     }).join("\n");
 

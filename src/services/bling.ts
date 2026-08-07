@@ -178,25 +178,40 @@ export const fetchBlingDeposits = async () => {
     return json.data || [];
 }
 
-export const fetchBlingProductDetail = async (produtoId: number) => {
+export const fetchBlingProductDetail = async (produtoId: number, retries = 5): Promise<any> => {
     const token = await refreshTokenIfNeeded();
     if (!token) throw new Error("Não autorizado. Conecte com o Bling na aba Integrações.");
 
-    const res = await fetch(`${BLING_API_BASE}/produtos/${produtoId}`, {
-        headers: {
-            'Authorization': `Bearer ${token}`
+    const delay = (ms: number) => new Promise(res => setTimeout(res, ms));
+
+    for (let attempt = 0; attempt <= retries; attempt++) {
+        try {
+            const res = await fetch(`${BLING_API_BASE}/produtos/${produtoId}`, {
+                headers: {
+                    'Authorization': `Bearer ${token}`
+                }
+            });
+
+            if (res.status === 429) {
+                console.warn(`Bling Rate Limit (429) no ID ${produtoId}. Aguardando ${1500 * (attempt + 1)}ms...`);
+                await delay(1500 * (attempt + 1));
+                continue;
+            }
+
+            if (!res.ok) {
+                const text = await res.text();
+                throw new Error(`Erro ao buscar produto no Bling (${res.status}): ${text.slice(0, 100)}`);
+            }
+
+            const json = await res.json();
+            if (json.error) throw new Error(json.error.description || "Erro ao buscar detalhes do produto no Bling");
+
+            return json.data;
+        } catch (err: any) {
+            if (attempt === retries) throw err;
+            await delay(1000);
         }
-    });
-
-    if (!res.ok) {
-        const text = await res.text();
-        throw new Error(`Erro ao buscar produto no Bling (${res.status}): ${text.slice(0, 100)}`);
     }
-
-    const json = await res.json();
-    if (json.error) throw new Error(json.error.description || "Erro ao buscar detalhes do produto no Bling");
-
-    return json.data;
 }
 
 export const postBlingStock = async (produtoId: number, depositoId: number, quantidade: number, observacoes?: string) => {
@@ -304,22 +319,41 @@ export const linkBlingSupplierCode = async (produtoId: number, codigoFornecedor:
     }
 }
 
-export const updateBlingProduct = async (produtoId: number, data: { codigo?: string; nome?: string; codigo_fornecedor?: string }) => {
+export const updateBlingProduct = async (produtoId: number, data: { codigo?: string; nome?: string; codigo_fornecedor?: string }, retries = 5) => {
     const token = await refreshTokenIfNeeded();
     if (!token) throw new Error("Não autorizado. Conecte com o Bling na aba Integrações.");
 
-    // Buscar dados atuais do produto no Bling para preservar preço, unidade, foto (mídia), estrutura, etc.
+    const delay = (ms: number) => new Promise(res => setTimeout(res, ms));
+
+    // 1. OBRIGATÓRIO: Buscar o cadastro completo e atual do produto no Bling com sistema de retry contra Rate Limit (429)
     let existingProduct: any = null;
-    try {
-        const getRes = await fetch(`${BLING_API_BASE}/produtos/${produtoId}`, {
-            headers: { 'Authorization': `Bearer ${token}` }
-        });
-        if (getRes.ok) {
-            const getJson = await getRes.json();
-            existingProduct = getJson?.data || null;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+        try {
+            const getRes = await fetch(`${BLING_API_BASE}/produtos/${produtoId}`, {
+                headers: { 'Authorization': `Bearer ${token}` }
+            });
+
+            if (getRes.status === 429) {
+                console.warn(`Bling Rate Limit (429) ao consultar produto ${produtoId}. Aguardando ${1500 * (attempt + 1)}ms...`);
+                await delay(1500 * (attempt + 1));
+                continue;
+            }
+
+            if (getRes.ok) {
+                const getJson = await getRes.json();
+                existingProduct = getJson?.data || null;
+                if (existingProduct) break;
+            }
+        } catch (e) {
+            console.warn(`Tentativa ${attempt} falhou ao carregar produto ${produtoId} no Bling:`, e);
+            if (attempt === retries) throw e;
+            await delay(1000);
         }
-    } catch (e) {
-        console.warn("Não foi possível carregar dados prévios do produto no Bling:", e);
+    }
+
+    // TRAVA DE SEGURANÇA MÁXIMA: Se não conseguiu obter os dados originais do Bling, CANCELA O PUT para NUNCA apagar o cadastro!
+    if (!existingProduct) {
+        throw new Error(`🔒 OPERAÇÃO CANCELADA POR SEGURANÇA: Não foi possível obter o cadastro original do produto (ID Bling ${produtoId}). Para evitar perda de descrição, marca, medidas ou fotos, NENHUMA alteração foi enviada ao Bling.`);
     }
 
     // BLOQUEIO RIGOROSO DE COMPOSIÇÃO (KITS): Se o produto for Composição/Kit no Bling, bloqueia qualquer alteração no cadastro do Bling
@@ -332,61 +366,45 @@ export const updateBlingProduct = async (produtoId: number, data: { codigo?: str
     }
 
     // Verificar se o nome ou o código (SKU) realmente mudaram no Bling
-    const nameChanged = data.nome && existingProduct?.nome && data.nome.trim() !== existingProduct.nome.trim();
-    const codeChanged = data.codigo && existingProduct?.codigo && data.codigo.trim() !== existingProduct.codigo.trim();
+    const currentName = String(existingProduct?.nome || '').trim();
+    const currentCode = String(existingProduct?.codigo || '').trim();
+    const targetName = data.nome ? String(data.nome).trim() : currentName;
+    const targetCode = data.codigo ? String(data.codigo).trim() : currentCode;
 
-    // Se o produto já existe no Bling e nem o nome nem o código mudaram, não chamamos o PUT no cadastro do produto
-    // Apenas vinculamos o código do fornecedor se necessário
-    if (existingProduct && !nameChanged && !codeChanged) {
+    const nameChanged = targetName !== '' && targetName !== currentName;
+    const codeChanged = targetCode !== '' && targetCode !== currentCode;
+
+    // Se nem o nome nem o código mudaram no Bling, NÃO CHAMAMOS O PUT no cadastro do produto!
+    // Apenas vinculamos o código do fornecedor se necessário. Isso garante ZERO risco ao cadastro!
+    if (!nameChanged && !codeChanged) {
         if (data.codigo_fornecedor && data.codigo_fornecedor.trim()) {
             await linkBlingSupplierCode(produtoId, data.codigo_fornecedor);
         }
         return existingProduct;
     }
 
-    const payload: any = {
-        tipo: existingProduct?.tipo || 'P',
-        situacao: existingProduct?.situacao || 'A',
-        formato: existingProduct?.formato || 'S'
-    };
+    // MONTAR PAYLOAD DE PUT PRESERVANDO 100% DOS DADOS ORIGINAIS DO BLING (Descrição, Marca, Medidas, Fotos, Tributação, etc.)
+    const payload: any = JSON.parse(JSON.stringify(existingProduct));
 
-    if (data.nome) payload.nome = data.nome;
-    else if (existingProduct?.nome) payload.nome = existingProduct.nome;
+    // Remover apenas campos internos / somente-leitura do Bling que impedem ou causam erro no PUT
+    delete payload.id;
+    delete payload.idProdutoPai;
+    delete payload.estoque;
+    delete payload.actionEstoque;
+    delete payload.variacao;
 
-    if (data.codigo) payload.codigo = data.codigo;
-    else if (existingProduct?.codigo) payload.codigo = existingProduct.codigo;
+    // Atualizar apenas o Nome e/ou o Código desejados
+    if (nameChanged) payload.nome = targetName;
+    if (codeChanged) payload.codigo = targetCode;
 
-    if (existingProduct) {
-        if (existingProduct.preco !== undefined && existingProduct.preco !== null && !isNaN(Number(existingProduct.preco))) {
-            payload.preco = Number(existingProduct.preco);
-        }
-        if (existingProduct.precoCusto !== undefined && existingProduct.precoCusto !== null && !isNaN(Number(existingProduct.precoCusto))) {
-            payload.precoCusto = Number(existingProduct.precoCusto);
-        }
-        if (existingProduct.unidade) payload.unidade = existingProduct.unidade;
-        if (existingProduct.categoria?.id) payload.categoria = { id: existingProduct.categoria.id };
-
-        // PRESERVAR MÍDIA / IMAGENS / FOTOS PARA NÃO APAGAR DO BLING
-        if (existingProduct.midia) payload.midia = existingProduct.midia;
-
-        // PRESERVAR ESTRUTURA / COMPONENTES (KITS)
-        if (existingProduct.estrutura) payload.estrutura = existingProduct.estrutura;
-
-        // PRESERVAR OUTRAS INFORMAÇÕES IMPORTANTES DO CADASTRO
-        if (existingProduct.marca) payload.marca = existingProduct.marca;
-        if (existingProduct.descricaoCurta) payload.descricaoCurta = existingProduct.descricaoCurta;
-        if (existingProduct.descricaoComplementar) payload.descricaoComplementar = existingProduct.descricaoComplementar;
-        if (existingProduct.observacoes) payload.observacoes = existingProduct.observacoes;
-        if (existingProduct.pesoLiq !== undefined && existingProduct.pesoLiq !== null) payload.pesoLiq = existingProduct.pesoLiq;
-        if (existingProduct.pesoBruto !== undefined && existingProduct.pesoBruto !== null) payload.pesoBruto = existingProduct.pesoBruto;
-        if (existingProduct.volumes !== undefined && existingProduct.volumes !== null) payload.volumes = existingProduct.volumes;
-        if (existingProduct.gtin) payload.gtin = existingProduct.gtin;
-        if (existingProduct.gtinEmbalagem) payload.gtinEmbalagem = existingProduct.gtinEmbalagem;
-        if (existingProduct.dimensoes) payload.dimensoes = existingProduct.dimensoes;
-        if (existingProduct.linhaProduto?.id) payload.linhaProduto = { id: existingProduct.linhaProduto.id };
-        if (existingProduct.condicao !== undefined && existingProduct.condicao !== null) payload.condicao = existingProduct.condicao;
-        if (existingProduct.freteGratis !== undefined) payload.freteGratis = existingProduct.freteGratis;
-        if (existingProduct.linkExterno) payload.linkExterno = existingProduct.linkExterno;
+    // Ajustar referências de objetos se necessário
+    if (payload.categoria && typeof payload.categoria === 'object') {
+        if (payload.categoria.id) payload.categoria = { id: Number(payload.categoria.id) };
+        else delete payload.categoria;
+    }
+    if (payload.linhaProduto && typeof payload.linhaProduto === 'object') {
+        if (payload.linhaProduto.id) payload.linhaProduto = { id: Number(payload.linhaProduto.id) };
+        else delete payload.linhaProduto;
     }
 
     const res = await fetch(`${BLING_API_BASE}/produtos/${produtoId}`, {

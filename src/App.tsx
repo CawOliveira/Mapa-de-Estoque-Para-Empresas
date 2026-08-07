@@ -15,8 +15,9 @@ import {
 import { analyzeProductImage } from './services/gemini';
 import { generateStandardizedSKU } from './services/skuGenerator';
 import { SkuGeneratorModal } from './components/SkuGeneratorModal';
+import { BlingSyncModal, BlingSyncStats } from './components/BlingSyncModal';
 import { supabase, isSupabaseConfigured } from './lib/supabase';
-import { exchangeCode, fetchBlingProducts } from './services/bling';
+import { exchangeCode, fetchBlingProducts, fetchBlingProductDetail } from './services/bling';
 import { Product, Street, QueueItem, Movement, User } from './types';
 
 const AUTH = { u: "admin", p: "123" };
@@ -154,6 +155,32 @@ const App: React.FC = () => {
   const [syncingBling, setSyncingBling] = useState(false);
   const [syncProgress, setSyncProgress] = useState('');
   const [syncingItemId, setSyncingItemId] = useState<string | null>(null);
+
+  const [syncModalState, setSyncModalState] = useState<{
+    isOpen: boolean;
+    step: 'idle' | 'fetching_products' | 'updating_db' | 'fetching_kits' | 'saving_kits' | 'done' | 'error';
+    progressPercent: number;
+    currentMessage: string;
+    logs: string[];
+    stats: BlingSyncStats;
+    syncKits: boolean;
+    syncRemoved: boolean;
+  }>({
+    isOpen: false,
+    step: 'idle',
+    progressPercent: 0,
+    currentMessage: '',
+    logs: [],
+    stats: {
+      totalBlingProducts: 0,
+      updatedProducts: 0,
+      newProducts: 0,
+      removedProducts: 0,
+      kitsProcessed: 0
+    },
+    syncKits: true,
+    syncRemoved: true
+  });
 
   const [compositionModal, setCompositionModal] = useState<{
     isOpen: boolean;
@@ -557,198 +584,296 @@ const App: React.FC = () => {
     }
   };
 
-  const handleSyncBling = async () => {
-      setSyncingBling(true);
-      setSyncProgress("Baixando do Bling...");
-      try {
-          const blingProds = await fetchBlingProducts((page, total) => {
-              setSyncProgress(`Baixando: ${total} produtos...`);
-          });
-          
-          let added = 0;
-          let updated = 0;
-
-          setSyncProgress("Processando fila no banco local...");
-          
-          const toInsert: Product[] = [];
-          
-          // Pra não sobreescrever os itens com upsert total (o Supabase não permite upsert parcial em múltiplos itens nativamente se a chave primária for gerada por nós, 
-          // mas como nós temos todas as chaves (inclusive do `existing`) podemos mandar o objeto inteiro no `upsert` com todas as chaves preenchidas.
-          const toUpsert: Product[] = [];
-
-          for (let bp of blingProds) {
-              const sku = String(bp.codigo).trim();
-              if (!sku) continue; // Skip products without SKU
-              
-              const blingId = String(bp.id);
-              const existingList = prods.filter(p => 
-                  !p.nome.startsWith('[EXCLUÍDO]') && (
-                      (p.id_bling && String(p.id_bling) === blingId) ||
-                      (p.sku_principal && p.sku_principal.trim().toLowerCase() === sku.toLowerCase())
-                  )
-              );
-              
-              const bpTipo = String(bp.tipo || '').toUpperCase();
-              const bpFormato = String(bp.formato || '').toUpperCase();
-              const isCompBp = bpTipo === 'E' || bpFormato === 'E';
-
-              if (existingList.length > 0) {
-                  for (const existing of existingList) {
-                      const isComp = isCompBp || String(existing.tipo_bling).toUpperCase() === 'E' || String(existing.formato_bling).toUpperCase() === 'E';
-                      toUpsert.push({
-                          id: existing.id,
-                          id_bling: blingId,
-                          sku_principal: sku,
-                          nome: bp.nome,
-                          image_url: bp.imagemURL || existing.image_url || '',
-                          estoque_bling: bp.estoque?.saldoVirtualTotal || 0,
-                          tipo_bling: isComp ? 'E' : (bp.tipo || existing.tipo_bling || 'S'),
-                          formato_bling: isComp ? 'E' : (bp.formato || existing.formato_bling || 'S'),
-                          estrutura_bling: existing.estrutura_bling || null,
-                          extras: existing.extras,
-                          id_rua: existing.id_rua,
-                          numero: existing.numero,
-                          nivel: existing.nivel,
-                          lado: existing.lado,
-                          ultima_contagem: existing.ultima_contagem,
-                          data_ultima_contagem: existing.data_ultima_contagem
-                      });
-                  }
-              } else {
-                  toInsert.push({
-                      id: `pb_${Date.now()}_${Math.random().toString(36).substr(2,9)}`,
-                      id_bling: String(bp.id),
-                      sku_principal: sku,
-                      nome: bp.nome,
-                      image_url: bp.imagemURL || '',
-                      estoque_bling: bp.estoque?.saldoVirtualTotal || 0,
-                      tipo_bling: isCompBp ? 'E' : (bp.tipo || 'S'),
-                      formato_bling: isCompBp ? 'E' : (bp.formato || 'S'),
-                      estrutura_bling: null,
-                      extras: '',
-                      id_rua: null,
-                      numero: 0,
-                      nivel: 0,
-                      lado: '',
-                      ultima_contagem: 0
-                  });
-              }
-          }
-          
-          // Batch process
-          const BATCH_SIZE = 500;
-          
-          for (let i = 0; i < toInsert.length; i += BATCH_SIZE) {
-              const chunk = toInsert.slice(i, i + BATCH_SIZE);
-              await supabase.from('produtos').insert(chunk);
-              added += chunk.length;
-              setSyncProgress(`Salvando novos: ${added}/${toInsert.length}`);
-          }
-          
-          for (let i = 0; i < toUpsert.length; i += BATCH_SIZE) {
-              const chunk = toUpsert.slice(i, i + BATCH_SIZE);
-              await supabase.from('produtos').upsert(chunk);
-              updated += chunk.length;
-              setSyncProgress(`Atualizando existentes: ${updated}/${toUpsert.length}`);
-          }
-          
-          await load();
-          showToast(`Sincronização OK! Novos: ${added} | Atualizados: ${updated}`);
-      } catch (e: any) {
-          showToast("Erro ao sincronizar: " + e.message);
-      } finally {
-          setSyncingBling(false);
-          setSyncProgress('');
-      }
-  };
-
-  const handleSyncCompositionsFromBling = async () => {
-    const compProds = prods.filter(p => isCompositionProduct(p) || String(p.tipo_bling).toUpperCase() === 'E' || String(p.formato_bling).toUpperCase() === 'E');
-    if (compProds.length === 0) {
-      showToast("Nenhum kit/composição encontrado no cadastro. Sincronize com o Bling primeiro.");
-      return;
-    }
+  const handleFullBlingSync = async (kitsOnly = false) => {
+    setSyncModalState(prev => ({
+      ...prev,
+      isOpen: true,
+      step: 'fetching_products',
+      progressPercent: 5,
+      currentMessage: kitsOnly ? 'Iniciando busca de kits no Bling...' : 'Conectando à API do Bling...',
+      logs: [`[${new Date().toLocaleTimeString()}] Iniciando processo de sincronização...`],
+      stats: { totalBlingProducts: 0, updatedProducts: 0, newProducts: 0, removedProducts: 0, kitsProcessed: 0 }
+    }));
     setSyncingBling(true);
-    setSyncProgress(`Buscando detalhes de ${compProds.length} kits no Bling...`);
+
+    const addLog = (msg: string) => {
+      setSyncModalState(prev => ({
+        ...prev,
+        logs: [...prev.logs, `[${new Date().toLocaleTimeString()}] ${msg}`]
+      }));
+    };
+
     try {
-      const { fetchBlingProductDetail } = await import('./services/bling');
-      let count = 0;
-      const compRowsToInsert: any[] = [];
-      const updatedProdsList = [...prods];
+      let blingProds: any[] = [];
+      let updatedProdsList = [...prods];
+      let added = 0;
+      let updated = 0;
+      let removed = 0;
 
-      for (const p of compProds) {
-        if (!p.id_bling) continue;
-        count++;
-        setSyncProgress(`Baixando Kit ${count}/${compProds.length}: ${p.nome.slice(0, 25)}...`);
-        try {
-          if (count > 1) await new Promise(r => setTimeout(r, 350));
-          const detail = await fetchBlingProductDetail(Number(p.id_bling));
-          const rawComps = detail?.estrutura?.componentes || detail?.estrutura?.itens || detail?.componentes || [];
-          if (rawComps.length > 0) {
-            const enrichedComps: any[] = [];
-            for (const c of rawComps) {
-              const compId = c.produto?.id || c.id;
-              let compCode = c.produto?.codigo || c.codigo || '';
-              let compName = c.produto?.nome || c.nome || '';
-              const localMatch = updatedProdsList.find(x => (x.id_bling && String(x.id_bling) === String(compId)) || (x.sku_principal && compCode && x.sku_principal.toLowerCase() === compCode.toLowerCase()));
-              if (localMatch) {
-                compCode = compCode || localMatch.sku_principal;
-                compName = compName || localMatch.nome;
-              }
-              enrichedComps.push({
-                produto: { id: compId, codigo: compCode, nome: compName },
-                quantidade: Number(c.quantidade || c.qtde || 1)
-              });
+      if (!kitsOnly) {
+        addLog("Baixando catálogo completo de produtos do Bling...");
+        blingProds = await fetchBlingProducts((page, total) => {
+          setSyncModalState(prev => ({
+            ...prev,
+            progressPercent: Math.min(30, Math.round((total / 1000) * 30)),
+            currentMessage: `Baixando do Bling: Página ${page} (${total} produtos encontrados)...`
+          }));
+        });
 
-              compRowsToInsert.push({
-                id_bling_pai: String(p.id_bling),
-                sku_pai: p.sku_principal || '',
-                nome_pai: p.nome || '',
-                id_bling_filho: String(compId || ''),
-                sku_filho: compCode,
-                nome_filho: compName,
-                quantidade: Number(c.quantidade || c.qtde || 1)
+        addLog(`✅ Download do catálogo concluído: ${blingProds.length} produtos retornados pelo Bling.`);
+        setSyncModalState(prev => ({
+          ...prev,
+          step: 'updating_db',
+          progressPercent: 35,
+          currentMessage: 'Comparando cadastro e atualizando o banco de dados Supabase...',
+          stats: { ...prev.stats, totalBlingProducts: blingProds.length }
+        }));
+
+        const activeBlingIds = new Set(blingProds.map(bp => String(bp.id)));
+        const toInsert: Product[] = [];
+        const toUpsert: Product[] = [];
+
+        for (let bp of blingProds) {
+          const sku = String(bp.codigo || '').trim();
+          if (!sku) continue;
+
+          const blingId = String(bp.id);
+          const existingList = updatedProdsList.filter(p =>
+            !p.nome.startsWith('[EXCLUÍDO]') && (
+              (p.id_bling && String(p.id_bling) === blingId) ||
+              (p.sku_principal && p.sku_principal.trim().toLowerCase() === sku.toLowerCase())
+            )
+          );
+
+          const bpTipo = String(bp.tipo || '').toUpperCase();
+          const bpFormato = String(bp.formato || '').toUpperCase();
+          const isCompBp = bpTipo === 'E' || bpFormato === 'E';
+
+          if (existingList.length > 0) {
+            for (const existing of existingList) {
+              const isComp = isCompBp || String(existing.tipo_bling).toUpperCase() === 'E' || String(existing.formato_bling).toUpperCase() === 'E';
+              toUpsert.push({
+                id: existing.id,
+                id_bling: blingId,
+                sku_principal: sku,
+                nome: bp.nome,
+                image_url: bp.imagemURL || existing.image_url || '',
+                estoque_bling: bp.estoque?.saldoVirtualTotal || 0,
+                tipo_bling: isComp ? 'E' : (bp.tipo || existing.tipo_bling || 'S'),
+                formato_bling: isComp ? 'E' : (bp.formato || existing.formato_bling || 'S'),
+                estrutura_bling: existing.estrutura_bling || null,
+                extras: existing.extras,
+                id_rua: existing.id_rua,
+                numero: existing.numero,
+                nivel: existing.nivel,
+                lado: existing.lado,
+                ultima_contagem: existing.ultima_contagem,
+                data_ultima_contagem: existing.data_ultima_contagem
               });
             }
+          } else {
+            toInsert.push({
+              id: `pb_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+              id_bling: String(bp.id),
+              sku_principal: sku,
+              nome: bp.nome,
+              image_url: bp.imagemURL || '',
+              estoque_bling: bp.estoque?.saldoVirtualTotal || 0,
+              tipo_bling: isCompBp ? 'E' : (bp.tipo || 'S'),
+              formato_bling: isCompBp ? 'E' : (bp.formato || 'S'),
+              estrutura_bling: null,
+              extras: '',
+              id_rua: null,
+              numero: 0,
+              nivel: 0,
+              lado: '',
+              ultima_contagem: 0
+            });
+          }
+        }
 
-            const estObj = { componentes: enrichedComps };
-            const idx = updatedProdsList.findIndex(x => x.id === p.id);
-            if (idx !== -1) {
-              updatedProdsList[idx] = {
-                ...updatedProdsList[idx],
-                tipo_bling: 'E',
-                formato_bling: 'E',
-                estrutura_bling: estObj
+        if (syncModalState.syncRemoved) {
+          addLog("Verificando itens no catálogo local que não existem mais no Bling...");
+          for (const existing of updatedProdsList) {
+            if (existing.id_bling && !activeBlingIds.has(String(existing.id_bling)) && !existing.nome.startsWith('[EXCLUÍDO]')) {
+              removed++;
+              const markedProduct: Product = {
+                ...existing,
+                nome: `[EXCLUÍDO NO BLING] ${existing.nome}`,
+                id_rua: null,
+                numero: 0,
+                nivel: 0,
+                lado: ''
               };
+              toUpsert.push(markedProduct);
+              addLog(`⚠️ Item removido/desativado no Bling: SKU ${existing.sku_principal} (${existing.nome})`);
             }
           }
-        } catch (e) {
-          console.warn(`Erro ao buscar componentes do kit ${p.nome}:`, e);
         }
-      }
 
-      setProds(updatedProdsList);
-
-      if (isSupabaseConfigured && compRowsToInsert.length > 0) {
-        setSyncProgress("Salvando composições no Supabase...");
-        const parentIds = Array.from(new Set(compRowsToInsert.map(r => r.id_bling_pai)));
-        for (const pid of parentIds) {
-          await supabase.from('composicoes_produtos').delete().eq('id_bling_pai', pid);
-        }
         const BATCH_SIZE = 500;
-        for (let i = 0; i < compRowsToInsert.length; i += BATCH_SIZE) {
-          await supabase.from('composicoes_produtos').insert(compRowsToInsert.slice(i, i + BATCH_SIZE));
+        addLog(`Gravando ${toInsert.length} novos produtos e ${toUpsert.length} atualizações no Supabase...`);
+
+        for (let i = 0; i < toInsert.length; i += BATCH_SIZE) {
+          const chunk = toInsert.slice(i, i + BATCH_SIZE);
+          await supabase.from('produtos').insert(chunk);
+          added += chunk.length;
+        }
+
+        for (let i = 0; i < toUpsert.length; i += BATCH_SIZE) {
+          const chunk = toUpsert.slice(i, i + BATCH_SIZE);
+          await supabase.from('produtos').upsert(chunk);
+          updated += chunk.length;
+        }
+
+        addLog(`✅ Sucesso! Novos: ${added} | Atualizados: ${updated} | Removidos do Bling marcados: ${removed}`);
+        setSyncModalState(prev => ({
+          ...prev,
+          progressPercent: 55,
+          stats: { ...prev.stats, newProducts: added, updatedProducts: updated, removedProducts: removed }
+        }));
+      }
+
+      await load();
+      const freshRes = await supabase.from('produtos').select('*');
+      if (freshRes.data) updatedProdsList = freshRes.data as Product[];
+
+      if (syncModalState.syncKits || kitsOnly) {
+        addLog("Identificando kits e produtos com composição...");
+        const compProds = updatedProdsList.filter(p =>
+          isCompositionProduct(p) || String(p.tipo_bling).toUpperCase() === 'E' || String(p.formato_bling).toUpperCase() === 'E'
+        );
+
+        addLog(`📦 ${compProds.length} kits/composições identificados.`);
+
+        if (compProds.length > 0) {
+          setSyncModalState(prev => ({
+            ...prev,
+            step: 'fetching_kits',
+            currentMessage: `Baixando estrutura de ${compProds.length} kits no Bling...`
+          }));
+
+          let count = 0;
+          const compRowsToInsert: any[] = [];
+
+          for (const p of compProds) {
+            if (!p.id_bling) continue;
+            count++;
+            const progressVal = 55 + Math.round((count / compProds.length) * 35);
+            setSyncModalState(prev => ({
+              ...prev,
+              progressPercent: progressVal,
+              currentMessage: `Baixando Kit ${count}/${compProds.length}: ${p.nome.slice(0, 30)}...`
+            }));
+
+            try {
+              if (count > 1) await new Promise(r => setTimeout(r, 250));
+              const detail = await fetchBlingProductDetail(Number(p.id_bling));
+              const rawComps = detail?.estrutura?.componentes || detail?.estrutura?.itens || detail?.componentes || [];
+
+              if (rawComps.length > 0) {
+                const enrichedComps: any[] = [];
+                for (const c of rawComps) {
+                  const compId = c.produto?.id || c.id;
+                  let compCode = c.produto?.codigo || c.codigo || '';
+                  let compName = c.produto?.nome || c.nome || '';
+
+                  const localMatch = updatedProdsList.find(x =>
+                    (x.id_bling && String(x.id_bling) === String(compId)) ||
+                    (x.sku_principal && compCode && x.sku_principal.toLowerCase() === compCode.toLowerCase())
+                  );
+                  if (localMatch) {
+                    compCode = compCode || localMatch.sku_principal;
+                    compName = compName || localMatch.nome;
+                  }
+
+                  enrichedComps.push({
+                    produto: { id: compId, codigo: compCode, nome: compName },
+                    quantidade: Number(c.quantidade || c.qtde || 1)
+                  });
+
+                  compRowsToInsert.push({
+                    id_bling_pai: String(p.id_bling),
+                    sku_pai: p.sku_principal || '',
+                    nome_pai: p.nome || '',
+                    id_bling_filho: String(compId || ''),
+                    sku_filho: compCode,
+                    nome_filho: compName,
+                    quantidade: Number(c.quantidade || c.qtde || 1)
+                  });
+                }
+
+                const estObj = { componentes: enrichedComps };
+                const idx = updatedProdsList.findIndex(x => x.id === p.id);
+                if (idx !== -1) {
+                  updatedProdsList[idx] = {
+                    ...updatedProdsList[idx],
+                    tipo_bling: 'E',
+                    formato_bling: 'E',
+                    estrutura_bling: estObj
+                  };
+                }
+                addLog(`  ↳ Kit #${p.sku_principal}: ${enrichedComps.length} peças encontradas`);
+              } else {
+                addLog(`  ↳ Kit #${p.sku_principal}: Nenhuma estrutura retornada pelo Bling`);
+              }
+            } catch (e: any) {
+              addLog(`  ⚠️ Erro ao buscar kit #${p.sku_principal}: ${e.message}`);
+            }
+          }
+
+          if (compRowsToInsert.length > 0) {
+            setSyncModalState(prev => ({
+              ...prev,
+              step: 'saving_kits',
+              progressPercent: 95,
+              currentMessage: 'Salvando estruturas de kits no Supabase...'
+            }));
+
+            const parentIds = Array.from(new Set(compRowsToInsert.map(r => r.id_bling_pai)));
+            for (const pid of parentIds) {
+              await supabase.from('composicoes_produtos').delete().eq('id_bling_pai', pid);
+            }
+
+            const BATCH_SIZE = 500;
+            for (let i = 0; i < compRowsToInsert.length; i += BATCH_SIZE) {
+              await supabase.from('composicoes_produtos').insert(compRowsToInsert.slice(i, i + BATCH_SIZE));
+            }
+
+            addLog(`✅ Estruturas de ${compProds.length} kits salvas com sucesso!`);
+            setSyncModalState(prev => ({
+              ...prev,
+              stats: { ...prev.stats, kitsProcessed: compProds.length }
+            }));
+          }
         }
       }
 
-      showToast(`✅ Composições de ${compProds.length} kits salvas no banco com sucesso!`);
+      await load();
+      setSyncModalState(prev => ({
+        ...prev,
+        step: 'done',
+        progressPercent: 100,
+        currentMessage: 'Sincronização concluída com sucesso!'
+      }));
+      addLog("🎉 Processo de sincronização finalizado!");
+      showToast("✅ Sincronização geral com o Bling concluída!");
+
     } catch (err: any) {
-      showToast(`❌ Erro ao baixar composições: ${err.message}`);
+      addLog(`❌ ERRO: ${err.message}`);
+      setSyncModalState(prev => ({
+        ...prev,
+        step: 'error',
+        currentMessage: `Erro: ${err.message}`
+      }));
+      showToast("Erro durante a sincronização: " + err.message);
     } finally {
       setSyncingBling(false);
-      setSyncProgress('');
     }
   };
+
+  const handleSyncBling = () => handleFullBlingSync(false);
+  const handleSyncCompositionsFromBling = () => handleFullBlingSync(true);
 
   useEffect(() => {
     const urlParams = new URLSearchParams(window.location.search);
@@ -881,7 +1006,7 @@ const App: React.FC = () => {
   const handleGenerateSingleSkuInForm = async () => {
     const currentName = nomeRef.current?.value || '';
     const currentSku = skuRef.current?.value || editItem?.sku_principal || clonedProduct?.sku_principal || '';
-    const isOriginal = isOriginalCheckboxRef.current?.checked || false;
+    const isOriginal = isOriginalCheckboxRef.current ? isOriginalCheckboxRef.current.checked : true;
 
     if (!currentName.trim()) {
       showToast("Preencha a Descrição do produto primeiro para gerar o SKU!");
@@ -3516,7 +3641,7 @@ const App: React.FC = () => {
                                     {!isClone && !isCompItem && (
                                       <div className="flex items-center gap-2">
                                         <label className="flex items-center gap-1 text-[10px] font-bold text-amber-800 bg-amber-50 px-2 py-0.5 rounded-lg border border-amber-200 cursor-pointer select-none">
-                                          <input ref={isOriginalCheckboxRef} type="checkbox" className="rounded border-amber-300 text-amber-600 focus:ring-amber-500 w-3 h-3 cursor-pointer" />
+                                          <input ref={isOriginalCheckboxRef} type="checkbox" defaultChecked className="rounded border-amber-300 text-amber-600 focus:ring-amber-500 w-3 h-3 cursor-pointer" />
                                           <span>Original</span>
                                         </label>
                                         <button type="button" onClick={handleGenerateSingleSkuInForm} disabled={generatingSkuInForm} className="text-[10px] font-black uppercase text-indigo-600 hover:text-indigo-800 flex items-center gap-1 bg-indigo-50 px-2 py-0.5 rounded-lg border border-indigo-200 transition-all hover:bg-indigo-100">
@@ -4627,23 +4752,25 @@ const App: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="flex flex-col md:flex-row gap-4 pt-4">
+                <div className="flex flex-col sm:flex-row gap-4 pt-4">
                   <button 
-                    className="btn-action bg-indigo-600 text-white w-full py-4 border-none flex-1 justify-center whitespace-nowrap"
+                    className="btn-action bg-indigo-600 hover:bg-indigo-700 text-white w-full py-4 border-none flex-1 justify-center whitespace-nowrap shadow-md"
                     onClick={handleAuthorizeBling}
                   >
                     <Icons.Link size={18} /> AUTORIZAR COM BLING
                   </button>
                   <button 
-                    className="btn-action bg-slate-900 text-white w-full py-4 border-none flex-1 justify-center whitespace-nowrap flex-col gap-1"
-                    onClick={handleSyncBling}
+                    className="btn-action bg-slate-900 hover:bg-slate-800 text-white w-full py-4 border-none flex-1 justify-center whitespace-nowrap flex-col gap-1 shadow-md"
+                    onClick={() => setSyncModalState(prev => ({ ...prev, isOpen: true }))}
                     disabled={syncingBling}
                   >
                     <div className="flex items-center gap-2">
                        {syncingBling ? <Icons.Loader className="animate-spin" size={18} /> : <Icons.RefreshCw size={18} />} 
-                       SINCRONIZAR ESTOQUE
+                       SINCRONIZAR TUDO COM BLING
                     </div>
-                    {syncingBling && syncProgress && <span className="text-[10px] text-slate-400 font-bold tracking-widest uppercase">{syncProgress}</span>}
+                    <span className="text-[10px] text-indigo-300 font-bold tracking-widest uppercase">
+                      {syncingBling ? (syncProgress || 'Sincronizando...') : 'Abrir Painel de Sincronização'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -4925,6 +5052,23 @@ const App: React.FC = () => {
               </div>
             </div>
           )}
+
+          <BlingSyncModal
+            isOpen={syncModalState.isOpen}
+            onClose={() => setSyncModalState(prev => ({ ...prev, isOpen: false }))}
+            isSyncing={syncingBling}
+            step={syncModalState.step}
+            progressPercent={syncModalState.progressPercent}
+            currentMessage={syncModalState.currentMessage}
+            logs={syncModalState.logs}
+            stats={syncModalState.stats}
+            syncKits={syncModalState.syncKits}
+            setSyncKits={v => setSyncModalState(prev => ({ ...prev, syncKits: v }))}
+            syncRemoved={syncModalState.syncRemoved}
+            setSyncRemoved={v => setSyncModalState(prev => ({ ...prev, syncRemoved: v }))}
+            onStartSync={() => handleFullBlingSync(false)}
+            onStartKitsOnly={() => handleFullBlingSync(true)}
+          />
 
           {confirmDialog.isOpen && (
             <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-[400] flex items-center justify-center p-4">
