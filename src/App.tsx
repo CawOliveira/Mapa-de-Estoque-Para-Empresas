@@ -797,32 +797,32 @@ const App: React.FC = () => {
           setSyncModalState(prev => ({
             ...prev,
             step: 'fetching_kits',
-            currentMessage: `Baixando estrutura de ${compProds.length} kits no Bling...`
+            currentMessage: `Processando e salvando ${compProds.length} kits no banco...`
           }));
 
           let count = 0;
           let validKitsCount = 0;
-          const compRowsToInsert: any[] = [];
-          const prodsToUpsert: Partial<Product>[] = [];
 
           for (const p of compProds) {
             if (!p.id_bling) continue;
             count++;
-            const progressVal = 50 + Math.round((count / compProds.length) * 40);
+            const progressVal = 50 + Math.round((count / compProds.length) * 45);
             setSyncModalState(prev => ({
               ...prev,
               progressPercent: progressVal,
-              currentMessage: `Baixando Kit ${count}/${compProds.length}: ${p.nome.slice(0, 30)}...`
+              currentMessage: `Kit ${count}/${compProds.length}: ${p.nome.slice(0, 30)}...`
             }));
 
             try {
-              if (count > 1) await new Promise(r => setTimeout(r, 250));
+              if (count > 1) await new Promise(r => setTimeout(r, 200));
               const detail = await fetchBlingProductDetail(Number(p.id_bling));
               const rawComps = detail?.estrutura?.componentes || detail?.estrutura?.itens || detail?.componentes || detail?.itens || (Array.isArray(detail?.estrutura) ? detail.estrutura : []);
 
               if (rawComps && rawComps.length > 0) {
                 validKitsCount++;
                 const enrichedComps: any[] = [];
+                const kitCompRows: any[] = [];
+
                 for (const c of rawComps) {
                   const compId = c.produto?.id || c.id;
                   let compCode = c.produto?.codigo || c.codigo || '';
@@ -842,7 +842,7 @@ const App: React.FC = () => {
                     quantidade: Number(c.quantidade || c.qtde || 1)
                   });
 
-                  compRowsToInsert.push({
+                  kitCompRows.push({
                     id_bling_pai: String(p.id_bling),
                     sku_pai: p.sku_principal || detail?.codigo || '',
                     nome_pai: p.nome || detail?.nome || '',
@@ -854,15 +854,17 @@ const App: React.FC = () => {
                 }
 
                 const estObj = { componentes: enrichedComps };
+                let prodToUpsert: Partial<Product>;
+
                 if (p.localProd) {
-                  prodsToUpsert.push({
+                  prodToUpsert = {
                     ...p.localProd,
                     tipo_bling: 'E',
                     formato_bling: 'E',
                     estrutura_bling: estObj
-                  });
+                  };
                 } else {
-                  prodsToUpsert.push({
+                  prodToUpsert = {
                     id: `pb_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
                     id_bling: String(p.id_bling),
                     sku_principal: p.sku_principal || detail?.codigo || '',
@@ -875,50 +877,30 @@ const App: React.FC = () => {
                     numero: 0,
                     nivel: 0,
                     lado: ''
-                  });
+                  };
                 }
-                addLog(`  ↳ Kit #${p.sku_principal || detail?.codigo}: ${enrichedComps.length} peças encontradas`);
+
+                // 💾 SALVAMENTO IMEDIATO NO SUPABASE POR KIT (Não perde se a página fechar!)
+                await supabase.from('produtos').upsert(prodToUpsert);
+                await supabase.from('composicoes_produtos').delete().eq('id_bling_pai', String(p.id_bling));
+                if (kitCompRows.length > 0) {
+                  await supabase.from('composicoes_produtos').insert(kitCompRows);
+                }
+
+                addLog(`  ↳ Kit #${p.sku_principal || detail?.codigo}: Salvo no banco com ${enrichedComps.length} peças`);
               } else {
                 addLog(`  ↳ Kit #${p.sku_principal || p.id_bling}: Nenhuma estrutura retornada pelo Bling`);
               }
             } catch (e: any) {
-              addLog(`  ⚠️ Erro ao buscar kit #${p.sku_principal || p.id_bling}: ${e.message}`);
+              addLog(`  ⚠️ Erro ao processar kit #${p.sku_principal || p.id_bling}: ${e.message}`);
             }
           }
 
-          if (prodsToUpsert.length > 0) {
-            const BATCH_SIZE = 500;
-            for (let i = 0; i < prodsToUpsert.length; i += BATCH_SIZE) {
-              await supabase.from('produtos').upsert(prodsToUpsert.slice(i, i + BATCH_SIZE));
-            }
-          }
-
-          if (compRowsToInsert.length > 0) {
-            setSyncModalState(prev => ({
-              ...prev,
-              step: 'saving_kits',
-              progressPercent: 95,
-              currentMessage: 'Salvando componentes das composições no Supabase...'
-            }));
-
-            const parentIds = Array.from(new Set(compRowsToInsert.map(r => r.id_bling_pai)));
-            for (const pid of parentIds) {
-              await supabase.from('composicoes_produtos').delete().eq('id_bling_pai', pid);
-            }
-
-            const BATCH_SIZE = 500;
-            for (let i = 0; i < compRowsToInsert.length; i += BATCH_SIZE) {
-              await supabase.from('composicoes_produtos').insert(compRowsToInsert.slice(i, i + BATCH_SIZE));
-            }
-
-            addLog(`✅ Composições de ${validKitsCount} kits salvas no banco com sucesso!`);
-            setSyncModalState(prev => ({
-              ...prev,
-              stats: { ...prev.stats, kitsProcessed: validKitsCount }
-            }));
-          } else {
-            addLog(`⚠️ Nenhuma estrutura com componentes foi retornada pelo Bling.`);
-          }
+          addLog(`✅ Sincronização concluída! ${validKitsCount} kits foram processados e salvos permanentemente no banco.`);
+          setSyncModalState(prev => ({
+            ...prev,
+            stats: { ...prev.stats, kitsProcessed: validKitsCount }
+          }));
         }
       }
 
