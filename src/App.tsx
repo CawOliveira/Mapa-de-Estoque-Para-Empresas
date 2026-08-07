@@ -739,12 +739,59 @@ const App: React.FC = () => {
       if (freshRes.data) updatedProdsList = freshRes.data as Product[];
 
       if (syncModalState.syncKits || kitsOnly) {
-        addLog("Identificando kits e produtos com composição...");
-        const compProds = updatedProdsList.filter(p =>
-          isCompositionProduct(p) || String(p.tipo_bling).toUpperCase() === 'E' || String(p.formato_bling).toUpperCase() === 'E'
-        );
+        addLog("Iniciando busca abrangente de kits e composições no Bling...");
 
-        addLog(`📦 ${compProds.length} kits/composições identificados.`);
+        let blingKits: any[] = [];
+        try {
+          addLog("Consultando API do Bling para obter todos os produtos do tipo Estrutura/Composição...");
+          const { fetchBlingCompositionProducts } = await import('./services/bling');
+          blingKits = await fetchBlingCompositionProducts((page, total) => {
+            setSyncModalState(prev => ({
+              ...prev,
+              progressPercent: Math.min(50, 10 + Math.round((total / 50) * 40)),
+              currentMessage: `Buscando kits no Bling (encontrados ${total} kits até agora)...`
+            }));
+          });
+          addLog(`✅ Bling retornou ${blingKits.length} produtos de estrutura/composição diretos.`);
+        } catch (e: any) {
+          addLog(`⚠️ Erro ao consultar lista de kits no Bling: ${e.message}`);
+        }
+
+        // Montar lista unificada de candidatos a kit (Bling + Banco local)
+        const candidateMap = new Map<string, { id_bling: string; sku_principal: string; nome: string; localProd?: Product }>();
+
+        for (const bk of blingKits) {
+          const bId = String(bk.id);
+          const local = updatedProdsList.find(x => String(x.id_bling) === bId || (x.sku_principal && bk.codigo && x.sku_principal.toLowerCase() === String(bk.codigo).toLowerCase()));
+          candidateMap.set(bId, {
+            id_bling: bId,
+            sku_principal: bk.codigo || local?.sku_principal || '',
+            nome: bk.nome || local?.nome || '',
+            localProd: local
+          });
+        }
+
+        for (const p of updatedProdsList) {
+          if (!p.id_bling) continue;
+          const bId = String(p.id_bling);
+          const isComp = isCompositionProduct(p) || String(p.tipo_bling).toUpperCase() === 'E' || String(p.formato_bling).toUpperCase() === 'E';
+          const nameOrSkuUpper = (p.nome + ' ' + p.sku_principal).toUpperCase();
+          const looksLikeKit = nameOrSkuUpper.includes('KIT') || nameOrSkuUpper.includes('CONJUNTO') || nameOrSkuUpper.includes('JOGO');
+
+          if (isComp || looksLikeKit) {
+            if (!candidateMap.has(bId)) {
+              candidateMap.set(bId, {
+                id_bling: bId,
+                sku_principal: p.sku_principal || '',
+                nome: p.nome || '',
+                localProd: p
+              });
+            }
+          }
+        }
+
+        const compProds = Array.from(candidateMap.values());
+        addLog(`📦 Total de ${compProds.length} kits identificados para baixar estrutura e componentes do Bling.`);
 
         if (compProds.length > 0) {
           setSyncModalState(prev => ({
@@ -754,12 +801,14 @@ const App: React.FC = () => {
           }));
 
           let count = 0;
+          let validKitsCount = 0;
           const compRowsToInsert: any[] = [];
+          const prodsToUpsert: Partial<Product>[] = [];
 
           for (const p of compProds) {
             if (!p.id_bling) continue;
             count++;
-            const progressVal = 55 + Math.round((count / compProds.length) * 35);
+            const progressVal = 50 + Math.round((count / compProds.length) * 40);
             setSyncModalState(prev => ({
               ...prev,
               progressPercent: progressVal,
@@ -769,9 +818,10 @@ const App: React.FC = () => {
             try {
               if (count > 1) await new Promise(r => setTimeout(r, 250));
               const detail = await fetchBlingProductDetail(Number(p.id_bling));
-              const rawComps = detail?.estrutura?.componentes || detail?.estrutura?.itens || detail?.componentes || [];
+              const rawComps = detail?.estrutura?.componentes || detail?.estrutura?.itens || detail?.componentes || detail?.itens || (Array.isArray(detail?.estrutura) ? detail.estrutura : []);
 
-              if (rawComps.length > 0) {
+              if (rawComps && rawComps.length > 0) {
+                validKitsCount++;
                 const enrichedComps: any[] = [];
                 for (const c of rawComps) {
                   const compId = c.produto?.id || c.id;
@@ -794,8 +844,8 @@ const App: React.FC = () => {
 
                   compRowsToInsert.push({
                     id_bling_pai: String(p.id_bling),
-                    sku_pai: p.sku_principal || '',
-                    nome_pai: p.nome || '',
+                    sku_pai: p.sku_principal || detail?.codigo || '',
+                    nome_pai: p.nome || detail?.nome || '',
                     id_bling_filho: String(compId || ''),
                     sku_filho: compCode,
                     nome_filho: compName,
@@ -804,21 +854,42 @@ const App: React.FC = () => {
                 }
 
                 const estObj = { componentes: enrichedComps };
-                const idx = updatedProdsList.findIndex(x => x.id === p.id);
-                if (idx !== -1) {
-                  updatedProdsList[idx] = {
-                    ...updatedProdsList[idx],
+                if (p.localProd) {
+                  prodsToUpsert.push({
+                    ...p.localProd,
                     tipo_bling: 'E',
                     formato_bling: 'E',
                     estrutura_bling: estObj
-                  };
+                  });
+                } else {
+                  prodsToUpsert.push({
+                    id: `pb_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+                    id_bling: String(p.id_bling),
+                    sku_principal: p.sku_principal || detail?.codigo || '',
+                    nome: p.nome || detail?.nome || '',
+                    tipo_bling: 'E',
+                    formato_bling: 'E',
+                    estrutura_bling: estObj,
+                    estoque_bling: detail?.estoque?.saldoVirtualTotal || 0,
+                    extras: '',
+                    numero: 0,
+                    nivel: 0,
+                    lado: ''
+                  });
                 }
-                addLog(`  ↳ Kit #${p.sku_principal}: ${enrichedComps.length} peças encontradas`);
+                addLog(`  ↳ Kit #${p.sku_principal || detail?.codigo}: ${enrichedComps.length} peças encontradas`);
               } else {
-                addLog(`  ↳ Kit #${p.sku_principal}: Nenhuma estrutura retornada pelo Bling`);
+                addLog(`  ↳ Kit #${p.sku_principal || p.id_bling}: Nenhuma estrutura retornada pelo Bling`);
               }
             } catch (e: any) {
-              addLog(`  ⚠️ Erro ao buscar kit #${p.sku_principal}: ${e.message}`);
+              addLog(`  ⚠️ Erro ao buscar kit #${p.sku_principal || p.id_bling}: ${e.message}`);
+            }
+          }
+
+          if (prodsToUpsert.length > 0) {
+            const BATCH_SIZE = 500;
+            for (let i = 0; i < prodsToUpsert.length; i += BATCH_SIZE) {
+              await supabase.from('produtos').upsert(prodsToUpsert.slice(i, i + BATCH_SIZE));
             }
           }
 
@@ -827,7 +898,7 @@ const App: React.FC = () => {
               ...prev,
               step: 'saving_kits',
               progressPercent: 95,
-              currentMessage: 'Salvando estruturas de kits no Supabase...'
+              currentMessage: 'Salvando componentes das composições no Supabase...'
             }));
 
             const parentIds = Array.from(new Set(compRowsToInsert.map(r => r.id_bling_pai)));
@@ -840,11 +911,13 @@ const App: React.FC = () => {
               await supabase.from('composicoes_produtos').insert(compRowsToInsert.slice(i, i + BATCH_SIZE));
             }
 
-            addLog(`✅ Estruturas de ${compProds.length} kits salvas com sucesso!`);
+            addLog(`✅ Composições de ${validKitsCount} kits salvas no banco com sucesso!`);
             setSyncModalState(prev => ({
               ...prev,
-              stats: { ...prev.stats, kitsProcessed: compProds.length }
+              stats: { ...prev.stats, kitsProcessed: validKitsCount }
             }));
+          } else {
+            addLog(`⚠️ Nenhuma estrutura com componentes foi retornada pelo Bling.`);
           }
         }
       }

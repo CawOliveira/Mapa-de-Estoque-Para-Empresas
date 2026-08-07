@@ -157,6 +157,60 @@ export const fetchBlingProducts = async (onProgress?: (page: number, total: numb
     return allProducts;
 }
 
+export const fetchBlingCompositionProducts = async (onProgress?: (page: number, total: number) => void) => {
+    const token = await refreshTokenIfNeeded();
+    if (!token) throw new Error("Não autorizado. Conecte com o Bling na aba Integrações.");
+
+    const mapById = new Map<number, any>();
+    const delay = (ms: number) => new Promise(res => setTimeout(res, ms));
+
+    const fetchByFilter = async (queryParam: string) => {
+        let page = 1;
+        let hasMore = true;
+
+        while (hasMore) {
+            await delay(350);
+            const res = await fetch(`${BLING_API_BASE}/produtos?pagina=${page}&limite=100&${queryParam}`, {
+                headers: { 'Authorization': `Bearer ${token}` }
+            });
+
+            if (res.status === 429) {
+                await delay(2000);
+                continue;
+            }
+
+            if (!res.ok) {
+                break;
+            }
+
+            const json = await res.json();
+            const data = json.data || [];
+            for (const item of data) {
+                if (item && item.id) {
+                    mapById.set(item.id, item);
+                }
+            }
+
+            if (onProgress) {
+                onProgress(page, mapById.size);
+            }
+
+            if (data.length < 100) {
+                hasMore = false;
+            } else {
+                page++;
+            }
+        }
+    };
+
+    // Tenta buscar por tipo=E, formato=E, criterio=5
+    try { await fetchByFilter('tipo=E'); } catch (e) { console.warn("Erro ao buscar tipo=E:", e); }
+    try { await fetchByFilter('formato=E'); } catch (e) { console.warn("Erro ao buscar formato=E:", e); }
+    try { await fetchByFilter('criterio=5'); } catch (e) { console.warn("Erro ao buscar criterio=5:", e); }
+
+    return Array.from(mapById.values());
+}
+
 export const fetchBlingDeposits = async () => {
     const token = await refreshTokenIfNeeded();
     if (!token) throw new Error("Não autorizado. Conecte com o Bling na aba Integrações.");
