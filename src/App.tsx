@@ -17,7 +17,7 @@ import { generateStandardizedSKU } from './services/skuGenerator';
 import { SkuGeneratorModal } from './components/SkuGeneratorModal';
 import { BlingSyncModal, BlingSyncStats } from './components/BlingSyncModal';
 import { supabase, isSupabaseConfigured } from './lib/supabase';
-import { exchangeCode, fetchBlingProducts, fetchBlingProductDetail } from './services/bling';
+import { exchangeCode, fetchBlingProducts, fetchBlingProductDetail, fetchBlingDeposits, fetchBlingStockBalances } from './services/bling';
 import { Product, Street, QueueItem, Movement, User } from './types';
 
 const AUTH = { u: "admin", p: "123" };
@@ -930,6 +930,135 @@ const App: React.FC = () => {
 
   const handleSyncBling = () => handleFullBlingSync(false);
   const handleSyncCompositionsFromBling = () => handleFullBlingSync(true);
+
+  const handleSyncStockBalancesOnly = async () => {
+    setSyncingBling(true);
+    setSyncModalState(prev => ({
+      ...prev,
+      isOpen: true,
+      step: 'fetching_products',
+      progressPercent: 10,
+      currentMessage: 'Buscando saldos de estoque atualizados no Bling...',
+      logs: [`[${new Date().toLocaleTimeString()}] Iniciando atualização rápida de saldos de estoque do Bling...`],
+      stats: { totalBlingProducts: 0, updatedProducts: 0, newProducts: 0, removedProducts: 0, kitsProcessed: 0 }
+    }));
+
+    const addLog = (msg: string) => {
+      setSyncModalState(prev => ({
+        ...prev,
+        logs: [...prev.logs, `[${new Date().toLocaleTimeString()}] ${msg}`]
+      }));
+    };
+
+    try {
+      addLog("Identificando depósito RBV Marcílio Oliveira no Bling...");
+      let targetDepId: number | null = null;
+      let targetDepName = "Padrão / Todos";
+      try {
+        const depositos = await fetchBlingDeposits();
+        const targetDep = depositos.find((d: any) => 
+          d.descricao?.toLowerCase().includes("marcilio") || 
+          d.descricao?.toLowerCase().includes("rbv")
+        ) || depositos[0];
+        if (targetDep) {
+          targetDepId = targetDep.id;
+          targetDepName = targetDep.descricao || `Depósito #${targetDep.id}`;
+          addLog(`✅ Depósito identificado: "${targetDepName}" (ID: ${targetDep.id})`);
+        }
+      } catch (depErr) {
+        addLog("Aviso: Utilizando saldos virtuais totais retornados pelo Bling.");
+      }
+
+      addLog("Baixando saldos da API Bling v3...");
+      const balances = await fetchBlingStockBalances((page, total) => {
+        setSyncModalState(prev => ({
+          ...prev,
+          progressPercent: Math.min(60, 15 + Math.round((total / 500) * 45)),
+          currentMessage: `Baixando saldos: página ${page} (${total} itens recebidos)...`
+        }));
+      });
+
+      addLog(`✅ ${balances.length} saldos de estoque retornados pelo Bling.`);
+
+      setSyncModalState(prev => ({
+        ...prev,
+        step: 'updating_db',
+        progressPercent: 65,
+        currentMessage: 'Mapeando e atualizando saldos de estoque no sistema...'
+      }));
+
+      // Cria mapa de saldos por ID e por SKU (caso exista)
+      const stockMapByBlingId = new Map<string, number>();
+      for (const item of balances) {
+        if (!item || !item.produto?.id) continue;
+        const blingId = String(item.produto.id);
+        let stockVal = 0;
+        if (targetDepId && Array.isArray(item.depositos) && item.depositos.length > 0) {
+          const depItem = item.depositos.find((d: any) => Number(d.id) === Number(targetDepId));
+          if (depItem) {
+            stockVal = depItem.saldoFisico !== undefined ? Number(depItem.saldoFisico) : (depItem.saldoVirtual !== undefined ? Number(depItem.saldoVirtual) : 0);
+          } else {
+            stockVal = item.saldoVirtualTotal !== undefined ? Number(item.saldoVirtualTotal) : (item.saldoFisicoTotal !== undefined ? Number(item.saldoFisicoTotal) : 0);
+          }
+        } else {
+          stockVal = item.saldoVirtualTotal !== undefined ? Number(item.saldoVirtualTotal) : (item.saldoFisicoTotal !== undefined ? Number(item.saldoFisicoTotal) : 0);
+        }
+        stockMapByBlingId.set(blingId, isNaN(stockVal) ? 0 : stockVal);
+      }
+
+      let updatedCount = 0;
+      const updatedProds = prods.map(p => {
+        if (p.id_bling && stockMapByBlingId.has(String(p.id_bling))) {
+          const newEstoque = stockMapByBlingId.get(String(p.id_bling))!;
+          if (p.estoque_bling !== newEstoque) {
+            updatedCount++;
+            return { ...p, estoque_bling: newEstoque };
+          }
+        }
+        return p;
+      });
+
+      if (isSupabaseConfigured && updatedCount > 0) {
+        addLog(`Gravando saldos de ${updatedCount} produtos no Supabase...`);
+        const changedProds = updatedProds.filter(p => p.id_bling && stockMapByBlingId.has(String(p.id_bling)));
+        const batchSize = 100;
+        for (let i = 0; i < changedProds.length; i += batchSize) {
+          const batch = changedProds.slice(i, i + batchSize).map(p => ({
+            id: p.id,
+            estoque_bling: p.estoque_bling
+          }));
+          await supabase.from('produtos').upsert(batch, { onConflict: 'id' });
+          setSyncModalState(prev => ({
+            ...prev,
+            progressPercent: Math.min(98, 70 + Math.round(((i + batch.length) / changedProds.length) * 28))
+          }));
+        }
+      }
+
+      setProds(updatedProds);
+      localStorage.setItem('rbv_prods', JSON.stringify(updatedProds));
+
+      setSyncModalState(prev => ({
+        ...prev,
+        step: 'done',
+        progressPercent: 100,
+        currentMessage: `Saldos atualizados com sucesso! (${updatedCount} alterados de ${balances.length} saldos Bling)`,
+        stats: { ...prev.stats, updatedProducts: updatedCount, totalBlingProducts: balances.length }
+      }));
+      addLog(`🎉 Atualização concluída com sucesso! Depósito: ${targetDepName}.`);
+      showToast(`✅ ${updatedCount} produtos tiveram o estoque atualizado do Bling!`);
+    } catch (err: any) {
+      addLog(`❌ ERRO: ${err.message}`);
+      setSyncModalState(prev => ({
+        ...prev,
+        step: 'error',
+        currentMessage: `Erro ao atualizar estoque: ${err.message}`
+      }));
+      showToast("Erro ao atualizar saldos de estoque: " + err.message);
+    } finally {
+      setSyncingBling(false);
+    }
+  };
 
   useEffect(() => {
     const urlParams = new URLSearchParams(window.location.search);
@@ -2904,6 +3033,15 @@ const App: React.FC = () => {
                   <div className="flex flex-wrap gap-2 w-full lg:w-auto">
                      <button onClick={() => { setFilter('all'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-3 py-2 rounded-xl font-black uppercase text-[10px] border-2 transition-all ${filter === 'all' ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'}`}>
                         TODOS ({prods.filter(p => !p.nome.startsWith('[EXCLUÍDO]')).length})
+                     </button>
+                     <button 
+                        onClick={handleSyncStockBalancesOnly} 
+                        disabled={syncingBling} 
+                        className="flex-1 md:flex-none px-3.5 py-2 rounded-xl font-black uppercase text-[10px] border-2 border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 flex items-center justify-center gap-1.5 transition-all shadow-sm active:scale-95"
+                        title="Atualizar apenas as quantidades em estoque do Bling (Depósito RBV Marcílio)"
+                     >
+                        <Icons.RefreshCw size={13} className={syncingBling ? "animate-spin text-indigo-600" : "text-indigo-600"} />
+                        {syncingBling ? 'ATUALIZANDO...' : '🔄 ATUALIZAR ESTOQUE'}
                      </button>
                      <button onClick={() => { setFilter(filter === 'compositions' ? 'all' : 'compositions'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-3 py-2 rounded-xl font-black uppercase text-[10px] border-2 flex items-center justify-center gap-1.5 transition-all ${filter === 'compositions' ? 'bg-purple-600 text-white border-purple-600' : 'bg-purple-50 text-purple-800 border-purple-200 hover:bg-purple-100'}`}>
                         <Icons.Layers size={13} /> KITS ({prods.filter(p => !p.nome.startsWith('[EXCLUÍDO]') && isCompositionProduct(p)).length})
@@ -4947,6 +5085,32 @@ const App: React.FC = () => {
                 </div>
               </div>
 
+              {/* CARD DE ATUALIZAÇÃO RÁPIDA DE SALDOS DE ESTOQUE */}
+              <div className="card-neo p-6 space-y-4 max-w-2xl bg-indigo-500/10 border-2 border-indigo-500/30">
+                <div className="flex items-start gap-3">
+                  <div className="p-3 bg-indigo-600 text-white rounded-xl shrink-0 shadow-md">
+                    <Icons.Package size={24} className={syncingBling ? "animate-spin" : ""} />
+                  </div>
+                  <div>
+                    <h3 className="font-black text-lg text-slate-800 uppercase tracking-tight flex items-center gap-2">
+                      Atualizar Apenas Saldos de Estoque (Bling)
+                    </h3>
+                    <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                      Consulta a API de saldos do Bling (Depósito <strong>RBV Marcílio Oliveira</strong>) e atualiza imediatamente as quantidades de estoque de todos os produtos cadastrados. Super rápido!
+                    </p>
+                  </div>
+                </div>
+
+                <button 
+                  className="btn-action bg-indigo-600 text-white w-full py-4 border-none justify-center font-black text-sm shadow-lg hover:bg-indigo-700 transition-all flex items-center gap-2"
+                  onClick={handleSyncStockBalancesOnly}
+                  disabled={syncingBling}
+                >
+                  <Icons.RefreshCw size={20} className={syncingBling ? "animate-spin" : ""} />
+                  {syncingBling ? "ATUALIZANDO SALDOS..." : "SINCRONIZAR SALDOS DE ESTOQUE AGORA"}
+                </button>
+              </div>
+
               {/* CARD DE SINCRONIZAÇÃO EM LOTE DOS PRODUTOS CONTADOS HOJE */}
               <div className="card-neo p-6 space-y-4 max-w-2xl bg-emerald-500/10 border-2 border-emerald-500/30">
                 <div className="flex items-start gap-3">
@@ -5240,6 +5404,7 @@ const App: React.FC = () => {
             setSyncRemoved={v => setSyncModalState(prev => ({ ...prev, syncRemoved: v }))}
             onStartSync={() => handleFullBlingSync(false)}
             onStartKitsOnly={() => handleFullBlingSync(true)}
+            onStartStockOnly={handleSyncStockBalancesOnly}
           />
 
           {confirmDialog.isOpen && (

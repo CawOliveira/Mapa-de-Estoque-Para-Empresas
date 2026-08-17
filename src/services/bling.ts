@@ -232,6 +232,59 @@ export const fetchBlingDeposits = async () => {
     return json.data || [];
 }
 
+export const fetchBlingStockBalances = async (onProgress?: (page: number, total: number) => void) => {
+    const token = await refreshTokenIfNeeded();
+    if (!token) throw new Error("Não autorizado. Conecte com o Bling na aba Integrações.");
+
+    let page = 1;
+    let hasMore = true;
+    const allBalances: any[] = [];
+    const delay = (ms: number) => new Promise(res => setTimeout(res, ms));
+
+    while (hasMore) {
+        try {
+            const res = await fetch(`${BLING_API_BASE}/estoques/saldos?pagina=${page}&limite=100`, {
+                headers: {
+                    'Authorization': `Bearer ${token}`
+                }
+            });
+
+            if (res.status === 429) {
+                console.warn(`Bling Rate Limit (429) na busca de saldos página ${page}. Aguardando...`);
+                await delay(1500);
+                continue;
+            }
+
+            if (!res.ok) {
+                const text = await res.text();
+                // Se a rota falhar por qualquer motivo na paginação, interrompe
+                console.warn(`Aviso na busca de saldos página ${page}:`, text);
+                break;
+            }
+
+            const json = await res.json();
+            const data = json.data || [];
+            allBalances.push(...data);
+
+            if (onProgress) {
+                onProgress(page, allBalances.length);
+            }
+
+            if (data.length < 100) {
+                hasMore = false;
+            } else {
+                page++;
+                await delay(250); // Respeita limites de requisição do Bling
+            }
+        } catch (err) {
+            console.error(`Erro ao buscar saldos página ${page}:`, err);
+            break;
+        }
+    }
+
+    return allBalances;
+};
+
 export const fetchBlingProductDetail = async (produtoId: number, retries = 5): Promise<any> => {
     const token = await refreshTokenIfNeeded();
     if (!token) throw new Error("Não autorizado. Conecte com o Bling na aba Integrações.");

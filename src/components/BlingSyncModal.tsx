@@ -24,6 +24,7 @@ export interface BlingSyncModalProps {
   setSyncRemoved: (v: boolean) => void;
   onStartSync: () => void;
   onStartKitsOnly: () => void;
+  onStartStockOnly?: () => void;
 }
 
 export const BlingSyncModal: React.FC<BlingSyncModalProps> = ({
@@ -40,7 +41,8 @@ export const BlingSyncModal: React.FC<BlingSyncModalProps> = ({
   syncRemoved,
   setSyncRemoved,
   onStartSync,
-  onStartKitsOnly
+  onStartKitsOnly,
+  onStartStockOnly
 }) => {
   if (!isOpen) return null;
 
@@ -148,13 +150,23 @@ export const BlingSyncModal: React.FC<BlingSyncModalProps> = ({
                   <Icons.Zap size={18} />
                   INICIAR SINCRONIZAÇÃO COMPLETA
                 </button>
+                {onStartStockOnly && (
+                  <button
+                    type="button"
+                    onClick={onStartStockOnly}
+                    className="btn-action bg-emerald-600 hover:bg-emerald-700 text-white py-3.5 justify-center font-black text-xs uppercase shadow-md"
+                  >
+                    <Icons.RefreshCw size={18} />
+                    Atualizar Apenas Estoque
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={onStartKitsOnly}
                   className="btn-action bg-purple-700 hover:bg-purple-800 text-white py-3.5 justify-center font-black text-xs uppercase shadow-md"
                 >
                   <Icons.Layers size={18} />
-                  Sincronizar Apenas Kits
+                  Sincronizar Kits
                 </button>
               </div>
             </div>
