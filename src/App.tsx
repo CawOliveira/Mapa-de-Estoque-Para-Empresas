@@ -119,6 +119,7 @@ const App: React.FC = () => {
   
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState('all');
+  const [displayLimit, setDisplayLimit] = useState(48);
   const [selStreet, setSelStreet] = useState('');
   const [selPos, setSelPos] = useState('');
   const [selLado, setSelLado] = useState('');
@@ -1603,6 +1604,63 @@ const App: React.FC = () => {
     return conflicts;
   }, [prods]);
 
+  const productLastCountMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (let i = 0; i < movements.length; i++) {
+      const m = movements[i];
+      if (m.data_hora) {
+        if (m.id_produto) {
+          const cur = map.get(m.id_produto) || 0;
+          if (m.data_hora > cur) map.set(m.id_produto, m.data_hora);
+        }
+        if (m.sku_produto) {
+          const key = m.sku_produto.trim().toLowerCase();
+          const cur = map.get(key) || 0;
+          if (m.data_hora > cur) map.set(key, m.data_hora);
+        }
+      }
+    }
+    return map;
+  }, [movements]);
+
+  const getProductCountTimestamp = useCallback((p: Product, _movs?: Movement[]): number | null => {
+    if (p.data_ultima_contagem) {
+      const t = typeof p.data_ultima_contagem === 'number' 
+        ? p.data_ultima_contagem 
+        : new Date(p.data_ultima_contagem).getTime();
+      if (!isNaN(t) && t > 0) return t;
+    }
+    const fromMap = productLastCountMap.get(p.id) || productLastCountMap.get((p.sku_principal || '').trim().toLowerCase());
+    if (fromMap && fromMap > 0) return fromMap;
+    return null;
+  }, [productLastCountMap]);
+
+  const formatCountDate = useCallback((p: Product) => {
+    const ts = getProductCountTimestamp(p);
+    if (!ts) return { formatted: 'Sem registro', relative: 'Nunca contado', textClass: 'text-amber-700 bg-amber-50 border-amber-200', ts: null };
+
+    const d = new Date(ts);
+    const formatted = d.toLocaleDateString('pt-BR') + ' ' + d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+    const daysAgo = Math.floor((Date.now() - ts) / (1000 * 60 * 60 * 24));
+
+    let relative = '';
+    let textClass = 'text-emerald-700 bg-emerald-50 border-emerald-200';
+
+    if (daysAgo <= 0) {
+      relative = 'Hoje';
+    } else if (daysAgo === 1) {
+      relative = 'Ontem';
+    } else if (daysAgo < 30) {
+      relative = `Há ${daysAgo}d`;
+    } else {
+      const months = Math.floor(daysAgo / 30);
+      relative = `Há ${months}m`;
+      textClass = months >= 3 ? 'text-rose-700 bg-rose-50 border-rose-200' : 'text-amber-700 bg-amber-50 border-amber-200';
+    }
+
+    return { formatted, relative, textClass, ts };
+  }, [getProductCountTimestamp]);
+
   const filtered = useMemo(() => {
     const t = search.toLowerCase().trim();
     const isConflictSearch = t === 'conflito' || t === 'duplicado' || t === 'conflito-sku' || t === 'conflitos';
@@ -1622,23 +1680,26 @@ const App: React.FC = () => {
 
       const isComp = isCompositionProduct(p);
 
-      if (filter === 'composition' && !isComp) {
+      if ((filter === 'compositions' || filter === 'composition') && !isComp) {
         return false;
       }
       if ((filter === 'no-composition' || filter === 'no-comp-no-dup') && isComp) {
         return false;
       }
+      if (filter === 'unallocated' || filter === 'pending') {
+        if (p.id_rua && p.id_rua !== '') return false;
+      }
+      if (filter === 'zero') {
+        const est = p.estoque_bling ?? 0;
+        if (est > 0) return false;
+      }
 
       const extras = (p.extras || "").toLowerCase();
       const codForn = (p.codigo_fornecedor || "").toLowerCase();
-      const m = (p.nome || "").toLowerCase().includes(t) || 
+      const m = !t || (p.nome || "").toLowerCase().includes(t) || 
                 (String(p.sku_principal) || "").toLowerCase().includes(t) ||
                 codForn.includes(t) ||
                 extras.includes(t);
-      
-      if (filter === 'pending') {
-        return m && (!p.id_rua || p.id_rua === "");
-      }
       
       if (filter === 'street' && selStreet) {
         let match = m && String(p.id_rua) === String(selStreet);
@@ -1653,7 +1714,7 @@ const App: React.FC = () => {
       return m;
     });
 
-    if (filter === 'no-duplicates' || filter === 'no-comp-no-dup') {
+    if (filter === 'duplicates' || filter === 'no-duplicates' || filter === 'no-comp-no-dup') {
       const seenSkus = new Set<string>();
       result = result.filter(p => {
         const skuKey = (p.sku_principal || '').trim().toLowerCase();
@@ -1661,6 +1722,14 @@ const App: React.FC = () => {
         if (seenSkus.has(skuKey)) return false;
         seenSkus.add(skuKey);
         return true;
+      });
+    }
+
+    if (filter === 'recent') {
+      return [...result].sort((a, b) => {
+        const tsA = getProductCountTimestamp(a) || 0;
+        const tsB = getProductCountTimestamp(b) || 0;
+        return tsB - tsA;
       });
     }
 
@@ -1674,7 +1743,7 @@ const App: React.FC = () => {
     }
 
     return [...result].reverse();
-  }, [prods, search, filter, selStreet, selLado, skuConflictMap]);
+  }, [prods, search, filter, selStreet, selLado, skuConflictMap, getProductCountTimestamp]);
 
   const historyUsers = useMemo(() => {
     const namesSeen = new Set<string>();
@@ -1916,58 +1985,6 @@ const App: React.FC = () => {
     });
   };
 
-  const getProductCountTimestamp = useCallback((p: Product, movs: Movement[]): number | null => {
-    if (p.data_ultima_contagem) {
-      const t = typeof p.data_ultima_contagem === 'number' 
-        ? p.data_ultima_contagem 
-        : new Date(p.data_ultima_contagem).getTime();
-      if (!isNaN(t) && t > 0) return t;
-    }
-    const pMovs = movs.filter(m => 
-      m.tipo === 'CONTAGEM' && 
-      (m.id_produto === p.id || (m.sku_produto && m.sku_produto === p.sku_principal))
-    );
-    if (pMovs.length > 0) {
-      const maxTime = Math.max(...pMovs.map(m => m.data_hora));
-      if (maxTime > 0) return maxTime;
-    }
-    if (p.ultima_contagem !== undefined && p.ultima_contagem > 0) {
-      const anyMovs = movs.filter(m => 
-        m.id_produto === p.id || (m.sku_produto && m.sku_produto === p.sku_principal)
-      );
-      if (anyMovs.length > 0) {
-        return Math.max(...anyMovs.map(m => m.data_hora));
-      }
-    }
-    return null;
-  }, []);
-
-  const formatCountDate = useCallback((p: Product) => {
-    const ts = getProductCountTimestamp(p, movements);
-    if (!ts) return { formatted: 'Sem registro', relative: 'Nunca contado', textClass: 'text-amber-700 bg-amber-50 border-amber-200', ts: null };
-
-    const d = new Date(ts);
-    const formatted = d.toLocaleDateString('pt-BR') + ' ' + d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
-    const daysAgo = Math.floor((Date.now() - ts) / (1000 * 60 * 60 * 24));
-
-    let relative = '';
-    let textClass = 'text-emerald-700 bg-emerald-50 border-emerald-200';
-
-    if (daysAgo <= 0) {
-      relative = 'Hoje';
-    } else if (daysAgo === 1) {
-      relative = 'Ontem';
-    } else if (daysAgo < 30) {
-      relative = `Há ${daysAgo}d`;
-    } else {
-      const months = Math.floor(daysAgo / 30);
-      relative = `Há ${months}m`;
-      textClass = months >= 3 ? 'text-rose-700 bg-rose-50 border-rose-200' : 'text-amber-700 bg-amber-50 border-amber-200';
-    }
-
-    return { formatted, relative, textClass, ts };
-  }, [movements, getProductCountTimestamp]);
-
   const reportFilteredProds = useMemo(() => {
     const t = search.toLowerCase().trim();
     const isConflictSearch = t === 'conflito' || t === 'duplicado' || t === 'conflito-sku' || t === 'conflitos';
@@ -1989,7 +2006,7 @@ const App: React.FC = () => {
         return false;
       }
 
-      const ts = getProductCountTimestamp(p, movements);
+      const ts = getProductCountTimestamp(p);
 
       // Inactivity / Period Filter
       if (reportInactivityFilter === 'recent_30d') {
@@ -2020,13 +2037,13 @@ const App: React.FC = () => {
     // Sort
     return res.sort((a, b) => {
       if (reportSort === 'date_desc') {
-        const tsA = getProductCountTimestamp(a, movements) || 0;
-        const tsB = getProductCountTimestamp(b, movements) || 0;
+        const tsA = getProductCountTimestamp(a) || 0;
+        const tsB = getProductCountTimestamp(b) || 0;
         return tsB - tsA;
       }
       if (reportSort === 'date_asc') {
-        const tsA = getProductCountTimestamp(a, movements) || 0;
-        const tsB = getProductCountTimestamp(b, movements) || 0;
+        const tsA = getProductCountTimestamp(a) || 0;
+        const tsB = getProductCountTimestamp(b) || 0;
         return tsA - tsB;
       }
       if (reportSort === 'qty_desc') {
@@ -2730,123 +2747,171 @@ const App: React.FC = () => {
                             </div>
                           )}
                         </div>
-                        <div className="md:text-right border-t md:border-t-0 md:border-l border-slate-100 pt-4 md:pt-0 md:pl-6">
-                          <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest mb-1">Realizado por</p>
-                          <div className="flex items-center md:justify-end gap-2">
-                            <div className="w-6 h-6 rounded-full bg-slate-100 flex items-center justify-center text-slate-500">
-                              <Icons.User size={12} />
-                            </div>
-                            <span className="text-[10px] font-black uppercase text-slate-900">{group.usuario}</span>
-                          </div>
-                        </div>
                       </div>
                     );
                   })
                 ) : (
-                  <div className="py-20 text-center card-neo border-dashed">
-                    <Icons.History className="mx-auto text-slate-200 mb-4" size={48} />
-                    <p className="text-slate-400 font-black uppercase text-xs">Nenhuma movimentação encontrada com os filtros atuais</p>
+                  <div className="text-center py-12 text-slate-400 font-bold uppercase text-xs">
+                    Nenhum registro de movimentação encontrado
                   </div>
                 )}
               </div>
             </div>
           )}
 
-          {view === 'search' && (
-            <div className="space-y-4 md:space-y-6">
-               {skuConflictMap.size > 0 && (
-                 <div className="p-4 bg-rose-50 border-2 border-rose-200 rounded-2xl flex flex-col md:flex-row items-start md:items-center justify-between gap-3 shadow-sm">
-                   <div className="flex items-center gap-3">
-                     <div className="p-2.5 bg-rose-500 text-white rounded-xl shrink-0">
-                       <Icons.AlertTriangle size={22} strokeWidth={2.5} />
+          {(view === 'search' || view === 'produtos' || view === 'estoque') && (
+            <div className="space-y-6">
+               {/* BARRA DE PESQUISA PRINCIPAL */}
+               <div className="card-neo p-4 md:p-6 space-y-4">
+                  <div className="flex flex-col md:flex-row gap-3">
+                     <div className="relative flex-1">
+                        <Icons.Search className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" size={20} strokeWidth={2.5} />
+                        <input 
+                           type="text" 
+                           placeholder="Buscar por produto, SKU, código fornecedor..." 
+                           value={search} 
+                           onChange={e => setSearch(e.target.value)} 
+                           className="w-full pl-12 pr-12 py-4 bg-slate-50 border-2 border-slate-200 rounded-2xl font-bold text-slate-800 placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:ring-4 focus:ring-indigo-500/10 transition-all outline-none text-sm md:text-base" 
+                        />
+                        {search && (
+                           <button 
+                              onClick={() => setSearch('')} 
+                              className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-1"
+                              title="Limpar pesquisa"
+                           >
+                              <Icons.X size={18} />
+                           </button>
+                        )}
                      </div>
-                     <div>
-                       <h4 className="font-black text-sm text-rose-950 uppercase tracking-tight">
-                         ⚠️ Atenção: {skuConflictMap.size} SKU(s) compartilhado(s) por produtos com nomes diferentes!
-                       </h4>
-                       <p className="text-xs text-rose-800 font-medium">
-                         Existem produtos com o mesmo SKU mas descrições distintas. Isso pode causar sobreposição ao salvar.
-                       </p>
+
+                     <div className="flex gap-2 shrink-0">
+                        <label 
+                           className={`px-4 py-3.5 rounded-2xl border-2 font-black text-xs uppercase flex items-center justify-center gap-2 cursor-pointer transition-all ${
+                              aiSearchLoading 
+                                 ? 'bg-purple-100 border-purple-300 text-purple-700 animate-pulse' 
+                                 : 'bg-purple-50 border-purple-200 text-purple-700 hover:bg-purple-100 hover:border-purple-300'
+                           }`}
+                           title="Buscar produto por foto"
+                        >
+                           <Icons.Camera size={18} strokeWidth={2.5} />
+                           <span className="hidden sm:inline">{aiSearchLoading ? 'Analisando...' : 'Foto'}</span>
+                           <input 
+                              type="file" 
+                              accept="image/*" 
+                              capture="environment" 
+                              className="hidden" 
+                              onChange={handleAiSearchAnalysis}
+                              disabled={aiSearchLoading}
+                           />
+                        </label>
                      </div>
-                   </div>
-                   <button 
-                     onClick={() => { setSearch('conflito'); }}
-                     className="px-4 py-2 bg-rose-600 text-white text-xs font-black rounded-xl uppercase hover:bg-rose-700 transition-all shrink-0 shadow-sm flex items-center gap-1.5"
-                   >
-                     <Icons.Search size={14} /> Filtrar Conflitos ({skuConflictMap.size})
-                   </button>
-                 </div>
-               )}
-               <div className="card-neo p-4 flex flex-col gap-4">
-                  <div className="flex items-center gap-2 relative">
-                    <input 
-                       placeholder="Buscar SKU ou nome..." 
-                       value={search} 
-                       onChange={e=>setSearch(e.target.value)} 
-                       className="w-full rounded-xl py-3 px-4 outline-none font-bold border-2 border-slate-100 pr-12" 
-                    />
-                    <label className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer bg-slate-100 p-2 rounded-lg hover:bg-slate-200 transition-colors" title="Preencher com IA Gemini">
-                       <input 
-                          type="file" 
-                          accept="image/*" 
-                          capture="environment"
-                          title="Preencher com Google Gemini (IA)"
-                          className="hidden" 
-                          onChange={handleAiSearchAnalysis} 
-                          disabled={aiSearchLoading}
-                       />
-                       {aiSearchLoading ? <Icons.Loader className="animate-spin text-indigo-600" size={18} /> : <Icons.Camera size={18} className="text-slate-500" />}
-                    </label>
-                  </div>
-                  
-                  <div className="flex flex-wrap gap-2 w-full border-b border-slate-100 pb-3 items-center">
-                     <select value={selStreet} onChange={e=>{setSelStreet(e.target.value); setFilter('street'); setSelPos(''); setSelLado('');}} className="flex-1 md:w-48 rounded-xl font-bold border-2 text-[10px] uppercase px-2 py-2">
-                        <option value="">FILTRAR RUA...</option>
-                        {sortedStreets.map(s => <option key={s.id} value={s.id}>{s.nome}</option>)}
-                     </select>
-                     {selStreet && (
-                       <>
-                         <select value={selLado} onChange={e=>setSelLado(e.target.value)} className="flex-1 md:w-32 rounded-xl font-bold border-2 text-[10px] uppercase bg-indigo-50 border-indigo-200 px-2 py-2">
-                            <option value="">TODOS LADOS</option>
-                            <option value="A">LADO A</option>
-                            <option value="B">LADO B</option>
-                            <option value="SEM">SEM LADO</option>
-                         </select>
-                         <select value={selPos} onChange={e=>setSelPos(e.target.value)} className="flex-1 md:w-32 rounded-xl font-bold border-2 text-[10px] uppercase bg-indigo-50 border-indigo-200 px-2 py-2">
-                            <option value="">TODAS POS.</option>
-                            {availablePositions.map(p => <option key={p} value={p}>P{p}</option>)}
-                         </select>
-                       </>
-                     )}
-                     {(search || selStreet || selPos || selLado || filter === 'pending' || filter === 'composition') && (
-                       <button 
-                         onClick={() => { setSearch(''); setSelStreet(''); setSelPos(''); setSelLado(''); setFilter('all'); }} 
-                         className="flex items-center justify-center gap-1 px-3 py-2 rounded-xl font-black uppercase text-[10px] text-slate-500 hover:bg-slate-100 hover:text-slate-700 transition-colors"
-                         title="Limpar Filtros"
-                       >
-                         <Icons.X size={14} strokeWidth={2.5} />
-                         <span className="hidden sm:inline">LIMPAR</span>
-                       </button>
-                     )}
                   </div>
 
-                  <div className="flex flex-wrap gap-2">
-                     <button onClick={() => { setFilter(filter === 'pending' ? 'all' : 'pending'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-3 py-2 rounded-xl font-black uppercase text-[10px] border-2 ${filter === 'pending' ? 'bg-red-600 text-white border-red-600' : 'bg-white text-slate-600 border-slate-200'}`}>PENDENTES</button>
-                     <button onClick={() => { setFilter(filter === 'composition' ? 'all' : 'composition'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-3 py-2 rounded-xl font-black uppercase text-[10px] border-2 flex items-center justify-center gap-1.5 transition-all ${filter === 'composition' ? 'bg-purple-600 text-white border-purple-600' : 'bg-purple-50 text-purple-800 border-purple-200 hover:bg-purple-100'}`}>
-                        <Icons.Layers size={14} /> KITS ({prods.filter(p => isCompositionProduct(p)).length})
+                  {/* SELEÇÃO DE RUA E FILTROS COMPLEMENTARES SE ESTIVER FILTRADO POR RUA */}
+                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+                     <div className="flex items-center gap-2 flex-1 min-w-[200px]">
+                        <Icons.MapPin size={16} className="text-indigo-600 shrink-0" />
+                        <select 
+                           value={selStreet} 
+                           onChange={e => {
+                              const val = e.target.value;
+                              setSelStreet(val);
+                              if (val) {
+                                 setFilter('street');
+                              } else if (filter === 'street') {
+                                 setFilter('all');
+                              }
+                           }}
+                           className="w-full py-2.5 px-3 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 outline-none focus:border-indigo-500"
+                        >
+                           <option value="">TODAS AS RUAS</option>
+                           {streets.map(s => (
+                              <option key={s.id} value={s.id}>RUA {s.nome}</option>
+                           ))}
+                        </select>
+                     </div>
+
+                     {selStreet && (
+                        <>
+                           <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
+                              <button 
+                                 onClick={() => setSelLado('')}
+                                 className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-all ${!selLado ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
+                              >
+                                 Ambos
+                              </button>
+                              <button 
+                                 onClick={() => setSelLado('A')}
+                                 className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-all ${selLado === 'A' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
+                              >
+                                 Lado A
+                              </button>
+                              <button 
+                                 onClick={() => setSelLado('B')}
+                                 className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-all ${selLado === 'B' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
+                              >
+                                 Lado B
+                              </button>
+                           </div>
+
+                           <select 
+                              value={selPos}
+                              onChange={e => setSelPos(e.target.value)}
+                              className="py-2.5 px-3 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 outline-none focus:border-indigo-500"
+                           >
+                              <option value="">TODAS POSIÇÕES</option>
+                              {Array.from(new Set(prods.filter(p => String(p.id_rua) === String(selStreet)).map(p => p.numero))).sort((a,b) => (Number(a)||0) - (Number(b)||0)).map(num => (
+                                 <option key={num} value={num}>Posição P{num}</option>
+                              ))}
+                           </select>
+                        </>
+                     )}
+
+                     {(search || selStreet || filter !== 'all' || selLado || selPos) && (
+                        <button 
+                           onClick={() => {
+                              setSearch('');
+                              setSelStreet('');
+                              setSelLado('');
+                              setSelPos('');
+                              setFilter('all');
+                           }}
+                           className="px-3 py-2 text-rose-600 hover:bg-rose-50 rounded-xl text-[10px] font-black uppercase flex items-center gap-1 transition-all ml-auto"
+                        >
+                           <Icons.XCircle size={14} /> Limpar Filtros
+                        </button>
+                     )}
+                  </div>
+               </div>
+
+               <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
+                  <div>
+                     <h2 className="text-2xl md:text-3xl font-black uppercase tracking-tighter italic">
+                        {filter === 'all' && 'Todos os Produtos'}
+                        {filter === 'street' && (selStreet ? `Rua ${streets.find(s => String(s.id) === String(selStreet))?.nome}` : 'Por Ruas')}
+                        {filter === 'unallocated' && 'Não Alocados'}
+                        {filter === 'zero' && 'Estoque Zerado'}
+                        {filter === 'recent' && 'Últimos Alterados'}
+                        {filter === 'compositions' && 'Kits / Composições'}
+                        {filter === 'duplicates' && 'Sem Duplicatas'}
+                        {filter === 'no-comp-no-dup' && 'Sem Kits & Duplicatas'}
+                     </h2>
+                     <p className="text-xs text-slate-400 font-bold uppercase tracking-wider">
+                        {filtered.length} {filtered.length === 1 ? 'PRODUTO ENCONTRADO' : 'PRODUTOS ENCONTRADOS'}
+                     </p>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2 w-full lg:w-auto">
+                     <button onClick={() => { setFilter('all'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-3 py-2 rounded-xl font-black uppercase text-[10px] border-2 transition-all ${filter === 'all' ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'}`}>
+                        TODOS ({prods.filter(p => !p.nome.startsWith('[EXCLUÍDO]')).length})
                      </button>
-                     <button 
-                        onClick={handleSyncCompositionsFromBling} 
-                        disabled={syncingBling}
-                        title="Baixar a estrutura de todos os kits/composições do Bling e salvar no banco"
-                        className="flex-1 md:flex-none px-3 py-2 rounded-xl font-black uppercase text-[10px] border-2 bg-purple-100 text-purple-900 border-purple-300 hover:bg-purple-200 transition-all flex items-center justify-center gap-1 disabled:opacity-50"
-                     >
-                        <Icons.Download size={13} /> SINC. COMPOSIÇÕES
+                     <button onClick={() => { setFilter(filter === 'compositions' ? 'all' : 'compositions'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-3 py-2 rounded-xl font-black uppercase text-[10px] border-2 flex items-center justify-center gap-1.5 transition-all ${filter === 'compositions' ? 'bg-purple-600 text-white border-purple-600' : 'bg-purple-50 text-purple-800 border-purple-200 hover:bg-purple-100'}`}>
+                        <Icons.Layers size={13} /> KITS ({prods.filter(p => !p.nome.startsWith('[EXCLUÍDO]') && isCompositionProduct(p)).length})
                      </button>
-                     <button onClick={() => { setFilter(filter === 'no-composition' ? 'all' : 'no-composition'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-3 py-2 rounded-xl font-black uppercase text-[10px] border-2 flex items-center justify-center gap-1.5 transition-all ${filter === 'no-composition' ? 'bg-blue-600 text-white border-blue-600' : 'bg-blue-50 text-blue-800 border-blue-200 hover:bg-blue-100'}`}>
-                        SEM KITS
+                     <button onClick={handleSyncCompositionsFromBling} disabled={syncingBling} className="flex-1 md:flex-none px-3 py-2 rounded-xl font-black uppercase text-[10px] border-2 border-purple-300 bg-white text-purple-700 hover:bg-purple-50 flex items-center justify-center gap-1.5 transition-all shadow-sm">
+                        <Icons.Download size={13} className={syncingBling ? "animate-bounce" : ""} /> {syncingBling ? 'SINCRONIZANDO...' : 'SINC. COMPOSIÇÕES'}
                      </button>
-                     <button onClick={() => { setFilter(filter === 'no-duplicates' ? 'all' : 'no-duplicates'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-3 py-2 rounded-xl font-black uppercase text-[10px] border-2 flex items-center justify-center gap-1.5 transition-all ${filter === 'no-duplicates' ? 'bg-amber-600 text-white border-amber-600' : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'}`}>
+                     <button onClick={() => { setFilter(filter === 'duplicates' ? 'all' : 'duplicates'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-3 py-2 rounded-xl font-black uppercase text-[10px] border-2 transition-all ${filter === 'duplicates' ? 'bg-amber-500 text-white border-amber-500' : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'}`}>
                         SEM DUPLICATAS
                      </button>
                      <button onClick={() => { setFilter(filter === 'no-comp-no-dup' ? 'all' : 'no-comp-no-dup'); setSelStreet(''); setSelPos(''); setSelLado(''); }} className={`flex-1 md:flex-none px-3 py-2 rounded-xl font-black uppercase text-[10px] border-2 flex items-center justify-center gap-1.5 transition-all ${filter === 'no-comp-no-dup' ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'}`}>
@@ -2958,22 +3023,27 @@ const App: React.FC = () => {
                                       ))}
                                    </div>
                                 </div>
-
-                                <div className="pt-3 border-t border-slate-100">
-                                   <div className="mb-2 flex gap-4">
-                                      <div className="text-left">
-                                         <p className="text-indigo-600 text-[10px] font-black uppercase mb-1">NÍVEL</p>
-                                         <div className="loc-highlight">
-                                            N{p.nivel}
-                                         </div>
-                                      </div>
-                                      <div className="text-left">
-                                         <p className="text-emerald-600 text-[10px] font-black uppercase mb-1">ÚLT. CONT. (QTD)</p>
-                                         <div className="loc-highlight !bg-emerald-50 !text-emerald-700 !border-emerald-200">
-                                            {p.ultima_contagem ?? 0}
-                                         </div>
-                                      </div>
-                                   </div>
+<div className="pt-3 border-t border-slate-100">
+                                    <div className="mb-2 grid grid-cols-3 gap-2 items-stretch">
+                                       <div className="text-left flex flex-col justify-between">
+                                          <p className="text-indigo-600 text-[9px] font-black uppercase mb-1 truncate">NÍVEL</p>
+                                          <div className="loc-highlight !text-xl md:!text-2xl flex-1 flex items-center justify-center bg-slate-50 rounded-xl border border-slate-200 py-1">
+                                             N{p.nivel}
+                                          </div>
+                                       </div>
+                                       <div className="text-left flex flex-col justify-between" title="Estoque Atual no depósito RBV Marcilio Oliveira (Bling)">
+                                          <p className="text-blue-600 text-[9px] font-black uppercase mb-1 truncate">EST. RBV</p>
+                                          <div className="loc-highlight !bg-blue-50 !text-blue-700 !border-blue-200 !text-xl md:!text-2xl px-2 py-1 text-center rounded-xl border flex-1 flex flex-col items-center justify-center shadow-sm">
+                                             {p.estoque_bling ?? 0}
+                                          </div>
+                                       </div>
+                                       <div className="text-left flex flex-col justify-between">
+                                          <p className="text-emerald-600 text-[9px] font-black uppercase mb-1 truncate">ÚLT. CONT.</p>
+                                          <div className="loc-highlight !bg-emerald-50 !text-emerald-700 !border-emerald-200 !text-xl md:!text-2xl px-2 py-1 text-center rounded-xl border flex-1 flex flex-col items-center justify-center shadow-sm">
+                                             {p.ultima_contagem ?? 0}
+                                          </div>
+                                       </div>
+                                    </div>
 
                                    {/* BANNER DATA DA ÚLTIMA CONTAGEM (GRANDONA E VISÍVEL) */}
                                    <div className="bg-slate-900 text-white rounded-xl p-3 my-3 flex items-center justify-between shadow-md border border-slate-800">
@@ -3030,7 +3100,7 @@ const App: React.FC = () => {
                     ))
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 md:gap-6">
-                      {filtered.map(p => {
+                      {filtered.slice(0, displayLimit).map(p => {
                         const rua = streets.find(s => String(s.id) === String(p.id_rua));
                         return (
                           <div key={p.id} className={`card-neo p-4 md:p-6 flex flex-col gap-3 border-2 transition-all relative ${selectedIds.includes(p.id) ? 'border-indigo-500 bg-indigo-50/30' : 'border-slate-100 hover:border-indigo-200'}`}>
@@ -3077,21 +3147,44 @@ const App: React.FC = () => {
                             </div>
 
                             <div className="pt-3 border-t border-slate-100">
-                               <div className="mb-2 flex gap-4">
+                               <div className="mb-2">
                                   {rua ? (
                                      <div className="text-left w-full">
-                                        <p className="text-indigo-600 text-xs font-black uppercase mb-1">RUA {rua.nome} {p.lado ? `(LADO ${p.lado})` : ''}</p>
-                                        <div className="flex gap-4 items-center">
-                                           <div className="loc-highlight text-2xl py-3">
-                                              P{p.numero} <span className="text-slate-200">/</span> N{p.nivel}
+                                        <p className="text-indigo-600 text-xs font-black uppercase mb-1.5 flex items-center gap-1">
+                                           <Icons.MapPin size={12} strokeWidth={2.5} />
+                                           RUA {rua.nome} {p.lado ? `(LADO ${p.lado})` : ''}
+                                        </p>
+                                        <div className="grid grid-cols-3 gap-2 items-stretch">
+                                           <div className="loc-highlight text-xl md:text-2xl py-2 px-1 text-center bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-center shadow-sm">
+                                              P{p.numero}<span className="text-slate-300 mx-0.5">/</span>N{p.nivel}
                                            </div>
-                                           <div className="loc-highlight !bg-emerald-50 !text-emerald-700 !border-emerald-200 text-2xl py-2 px-5 text-center">
-                                              <span className="text-[8px] block opacity-50">ÚLT. CONT. (QTD)</span>
-                                              {p.ultima_contagem ?? 0}
+                                           <div className="loc-highlight !bg-blue-50 !text-blue-700 !border-blue-200 text-xl md:text-2xl py-1.5 px-1 text-center border rounded-xl flex flex-col justify-center shadow-sm" title="Estoque Atual no depósito RBV Marcílio Oliveira (Bling)">
+                                              <span className="text-[8px] font-black uppercase block opacity-70 tracking-wider">EST. RBV</span>
+                                              <span>{p.estoque_bling ?? 0}</span>
+                                           </div>
+                                           <div className="loc-highlight !bg-emerald-50 !text-emerald-700 !border-emerald-200 text-xl md:text-2xl py-1.5 px-1 text-center border rounded-xl flex flex-col justify-center shadow-sm" title="Última contagem registrada no app">
+                                              <span className="text-[8px] font-black uppercase block opacity-70 tracking-wider">ÚLT. CONT.</span>
+                                              <span>{p.ultima_contagem ?? 0}</span>
                                            </div>
                                         </div>
                                      </div>
-                                  ) : <span className="text-amber-600 font-black uppercase text-xs italic">Não alocado</span>}
+                                  ) : (
+                                     <div className="text-left w-full space-y-1.5">
+                                        <span className="inline-block text-amber-700 font-black uppercase text-[10px] bg-amber-50 px-2.5 py-0.5 rounded-lg border border-amber-200">
+                                           ⚠️ NÃO ALOCADO
+                                        </span>
+                                        <div className="grid grid-cols-2 gap-2 items-stretch">
+                                           <div className="loc-highlight !bg-blue-50 !text-blue-700 !border-blue-200 text-xl md:text-2xl py-1.5 px-2 text-center border rounded-xl flex flex-col justify-center shadow-sm" title="Estoque Atual no depósito RBV Marcílio Oliveira (Bling)">
+                                              <span className="text-[8px] font-black uppercase block opacity-70 tracking-wider">EST. RBV</span>
+                                              <span>{p.estoque_bling ?? 0}</span>
+                                           </div>
+                                           <div className="loc-highlight !bg-emerald-50 !text-emerald-700 !border-emerald-200 text-xl md:text-2xl py-1.5 px-2 text-center border rounded-xl flex flex-col justify-center shadow-sm" title="Última contagem registrada no app">
+                                              <span className="text-[8px] font-black uppercase block opacity-70 tracking-wider">ÚLT. CONT.</span>
+                                              <span>{p.ultima_contagem ?? 0}</span>
+                                           </div>
+                                        </div>
+                                     </div>
+                                  )}
                                </div>
 
                                {/* BANNER DATA DA ÚLTIMA CONTAGEM (GRANDONA E VISÍVEL) */}
@@ -3145,6 +3238,19 @@ const App: React.FC = () => {
                         );
                       })}
                       {filtered.length === 0 && <div className="col-span-full py-10 text-center text-slate-400 font-bold uppercase text-xs">Nenhum produto encontrado</div>}
+                      {filtered.length > displayLimit && (
+                        <div className="col-span-full py-6 flex flex-col items-center gap-2">
+                          <button 
+                            type="button" 
+                            onClick={() => setDisplayLimit(prev => prev + 48)} 
+                            className="px-8 py-4 bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white font-black text-xs uppercase rounded-2xl shadow-xl shadow-indigo-600/20 transition-all flex items-center gap-2"
+                          >
+                            <Icons.ChevronDown size={18} strokeWidth={2.5} />
+                            CARREGAR MAIS PRODUTOS (Exibindo {Math.min(displayLimit, filtered.length)} de {filtered.length})
+                          </button>
+                          <span className="text-[10px] text-slate-400 font-bold uppercase">Ou digite na busca para filtrar exatamente o item desejado</span>
+                        </div>
+                      )}
                     </div>
                   )}
                </div>
@@ -3711,10 +3817,21 @@ const App: React.FC = () => {
                                   <label className="font-bold text-[10px] uppercase ml-1">Link da Imagem</label>
                                   <input name="img" defaultValue={editItem?.image_url || clonedProduct?.image_url} readOnly={isClone} placeholder="https://..." className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
                                 </div>
-                                <div className="space-y-1">
-                                  <label className="font-bold text-[10px] uppercase ml-1">Última Contagem (Qtd)</label>
-                                  <input name="uc" type="number" min="0" defaultValue={editItem?.ultima_contagem ?? clonedProduct?.ultima_contagem ?? 0} readOnly={isClone} onFocus={(e) => isClone && e.target.blur()} placeholder="Qtd" className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
-                                </div>
+                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                   <div className="space-y-1">
+                                     <label className="font-bold text-[10px] uppercase ml-1">Última Contagem (Qtd)</label>
+                                     <input name="uc" type="number" min="0" defaultValue={editItem?.ultima_contagem ?? clonedProduct?.ultima_contagem ?? 0} readOnly={isClone} onFocus={(e) => isClone && e.target.blur()} placeholder="Qtd" className={`w-full rounded-xl ${isClone ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''}`} />
+                                   </div>
+                                   <div className="space-y-1">
+                                     <label className="font-bold text-[10px] uppercase ml-1 text-blue-700 flex items-center gap-1">
+                                       <Icons.Package size={12} className="text-blue-600" /> Estoque RBV Marcílio (Bling)
+                                     </label>
+                                     <div className="w-full py-2 px-3 bg-blue-50/70 border border-blue-200 rounded-xl font-black text-blue-800 text-sm flex items-center justify-between">
+                                       <span>{editItem?.estoque_bling !== undefined ? editItem.estoque_bling : (clonedProduct?.estoque_bling ?? 0)}</span>
+                                       <span className="text-[10px] font-bold text-blue-500 uppercase">unidades</span>
+                                     </div>
+                                   </div>
+                                 </div>
                                 <div className="space-y-1">
                                   <label className="font-bold text-[10px] uppercase ml-1 text-emerald-700 flex items-center gap-1">
                                     <Icons.Calendar size={12} className="text-emerald-600" /> Data e Hora da Última Contagem
@@ -4681,7 +4798,7 @@ const App: React.FC = () => {
                           <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500">Nome / Localização</th>
                           <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500 text-center">Última Contagem (Qtd)</th>
                           <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500 text-center">Data da Contagem</th>
-                          <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500 text-center text-indigo-500">Estoque Bling</th>
+                          <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-blue-600 text-center">Estoque RBV Marcílio</th>
                         </tr>
                       </thead>
                       <tbody>
