@@ -1,4 +1,4 @@
-# RBV LOG MAPA ESTOQUE - API de Consulta de SKU e Localizações
+# WMS Mapa de Estoque - API de Consulta de SKU e Localizações
 
 Esta API foi criada para permitir que outros sistemas consultem facilmente o SKU correto, estoques e as localizações físicas de produtos no mapa de estoque de maneira simples e rápida.
 

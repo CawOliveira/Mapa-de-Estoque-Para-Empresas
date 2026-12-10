@@ -19,8 +19,22 @@ import { BlingSyncModal, BlingSyncStats } from './components/BlingSyncModal';
 import { supabase, isSupabaseConfigured } from './lib/supabase';
 import { exchangeCode, fetchBlingProducts, fetchBlingProductDetail, fetchBlingDeposits, fetchBlingStockBalances } from './services/bling';
 import { Product, Street, QueueItem, Movement, User } from './types';
+import { DEMO_USERS, DEMO_STREETS, DEMO_PRODUCTS, DEMO_MOVEMENTS } from './data/demoSeed';
 
-const AUTH = { u: "admin", p: "123" };
+const findTargetBlingDeposit = (depositos: any[], preferredName?: string) => {
+  if (!Array.isArray(depositos) || depositos.length === 0) return null;
+  const normalizeStr = (str: string) =>
+    str.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[\s_]+/g, " ").trim();
+  const target = normalizeStr(preferredName || "");
+  if (target) {
+    const exact = depositos.find((d: any) => normalizeStr(String(d.descricao || "")) === target);
+    if (exact) return exact;
+    const partial = depositos.find((d: any) => normalizeStr(String(d.descricao || "")).includes(target));
+    if (partial) return partial;
+    return null;
+  }
+  return depositos.find((d: any) => d.padrao) || depositos.find((d: any) => String(d.situacao || "").toUpperCase() === "A") || depositos[0];
+};
 
 const formatSKU = (val: any) => {
     if (!val) return "---";
@@ -103,10 +117,10 @@ const App: React.FC = () => {
   const [prods, setProds] = useState<Product[]>([]);
   const [movements, setMovements] = useState<Movement[]>([]);
   const [users, setUsers] = useState<User[]>([
-    { id: 'u_admin', email: 'admin@rbv.com', password: '123', role: 'admin', nome: 'Administrador' }
+    { id: 'u_admin', email: 'admin@demo.com', password: '123', role: 'admin', nome: 'Administrador' }
   ]);
   const [queue, setQueue] = useState<QueueItem[]>(() => {
-    const saved = localStorage.getItem('rbv_queue');
+    const saved = localStorage.getItem('wms_queue');
     return saved ? JSON.parse(saved) : [];
   });
   const [loading, setLoading] = useState(false);
@@ -153,6 +167,7 @@ const App: React.FC = () => {
   
   const [blingClientId, setBlingClientId] = useState('');
   const [blingClientSecret, setBlingClientSecret] = useState('');
+  const [blingDepositName, setBlingDepositName] = useState(() => localStorage.getItem('wms_bling_deposit') || '');
   const [syncingBling, setSyncingBling] = useState(false);
   const [syncProgress, setSyncProgress] = useState('');
   const [syncingItemId, setSyncingItemId] = useState<string | null>(null);
@@ -413,22 +428,11 @@ const App: React.FC = () => {
           let targetDepositoId = 0;
           
           const depositos = await fetchBlingDeposits();
-          const normalizeStr = (str: string) => 
-              str.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[\s_]+/g, " ");
-
-          const targetName = normalizeStr("RBV Marcilio Oliveira");
-
-          let deposito = depositos.find((d: any) => normalizeStr(String(d.descricao || '')) === targetName);
-          if (!deposito) {
-              deposito = depositos.find((d: any) => {
-                  const desc = normalizeStr(String(d.descricao || ''));
-                  return desc.includes("marcilio") || (desc.includes("rbv") && desc.includes("oliveira")) || desc.includes("rbv marcilio");
-              });
-          }
+          const deposito = findTargetBlingDeposit(depositos, blingDepositName);
 
           if (deposito) {
               targetDepositoId = deposito.id;
-              const obs = `substituido via app mapa estoque | SKU: ${p.sku_principal} | Cod. Fornecedor: ${p.codigo_fornecedor || 'N/A'} | Qtd anterior: ${p.estoque_bling || 0} | Qtd balanço: ${newCount}`;
+              const obs = `Atualizado via WMS Mapa Estoque | SKU: ${p.sku_principal} | Cod. Fornecedor: ${p.codigo_fornecedor || 'N/A'} | Qtd anterior: ${p.estoque_bling || 0} | Qtd balanço: ${newCount}`;
               
               await postBlingStock(Number(p.id_bling), targetDepositoId, newCount, obs);
 
@@ -457,7 +461,7 @@ const App: React.FC = () => {
 
               showToast(`Balanço enviado para o Bling (${deposito.descricao}) e espelhado localmente!`);
           } else {
-              // Deposit not found: save count locally ONLY (do NOT send to Matriz or Devolução)
+              // Deposit not found: save count locally ONLY
               const payload = { ultima_contagem: newCount, data_ultima_contagem: Date.now() };
 
               for (const instance of allInstances) {
@@ -478,15 +482,16 @@ const App: React.FC = () => {
                   });
               }
 
+              const depLabel = blingDepositName.trim() || 'Padrão';
               recordMovement({
                 id_produto: p.id,
                 nome_produto: p.nome,
                 sku_produto: p.sku_principal,
                 tipo: 'CONTAGEM',
-                detalhes: `⚠️ [Pendente de Atualização no Bling] Contagem de ${newCount} salva apenas localmente. Depósito RBV Marcilio não encontrado no Bling. SKU Antigo (Fornecedor): ${p.codigo_fornecedor || 'N/A'}`
+                detalhes: `⚠️ [Pendente de Atualização no Bling] Contagem de ${newCount} salva apenas localmente. Depósito '${depLabel}' não encontrado no Bling. SKU Antigo (Fornecedor): ${p.codigo_fornecedor || 'N/A'}`
               });
 
-              showToast(`⚠️ Depósito 'RBV Marcilio' não encontrado no Bling. A contagem (${newCount}) foi salva apenas LOCALMENTE no sistema (Pendente de sincronização com Bling).`);
+              showToast(`⚠️ Depósito '${depLabel}' não encontrado no Bling. A contagem (${newCount}) foi salva apenas LOCALMENTE.`);
           }
       } catch(err: any) {
           showToast("Erro ao enviar: " + err.message);
@@ -505,9 +510,9 @@ const App: React.FC = () => {
           await saveBlingConfig({ client_id: blingClientId, client_secret: blingClientSecret });
           
           const state = Math.random().toString(36).substring(7);
-          const redirectUri = "https://mapaestoquerbv.vercel.app/api/bling-webhook"; 
+          const redirectUri = `${window.location.origin}/api/bling-webhook`;
           
-          window.location.href = `https://www.bling.com.br/Api/v3/oauth/authorize?response_type=code&client_id=${blingClientId}&state=${state}&redirect_uri=https://mapaestoquerbv.vercel.app/api/bling-webhook`;
+          window.location.href = `https://www.bling.com.br/Api/v3/oauth/authorize?response_type=code&client_id=${encodeURIComponent(blingClientId)}&state=${state}&redirect_uri=${encodeURIComponent(redirectUri)}`;
       } catch (e: any) {
           showToast("Erro: " + e.message);
       }
@@ -951,15 +956,12 @@ const App: React.FC = () => {
     };
 
     try {
-      addLog("Identificando depósito RBV Marcílio Oliveira no Bling...");
+      addLog("Identificando depósito alvo no Bling...");
       let targetDepId: number | null = null;
       let targetDepName = "Padrão / Todos";
       try {
         const depositos = await fetchBlingDeposits();
-        const targetDep = depositos.find((d: any) => 
-          d.descricao?.toLowerCase().includes("marcilio") || 
-          d.descricao?.toLowerCase().includes("rbv")
-        ) || depositos[0];
+        const targetDep = findTargetBlingDeposit(depositos, blingDepositName) || depositos[0];
         if (targetDep) {
           targetDepId = targetDep.id;
           targetDepName = targetDep.descricao || `Depósito #${targetDep.id}`;
@@ -1036,7 +1038,7 @@ const App: React.FC = () => {
       }
 
       setProds(updatedProds);
-      localStorage.setItem('rbv_prods', JSON.stringify(updatedProds));
+      localStorage.setItem('wms_prods', JSON.stringify(updatedProds));
 
       setSyncModalState(prev => ({
         ...prev,
@@ -1127,7 +1129,7 @@ const App: React.FC = () => {
 
   const handleUpdateProfile = (updatedUser: User) => {
     setCurrentUser(updatedUser);
-    localStorage.setItem('rbv_user', JSON.stringify(updatedUser));
+    localStorage.setItem('wms_user', JSON.stringify(updatedUser));
     setUsers(prev => prev.map(u => u.id === updatedUser.id ? updatedUser : u));
     setQueue(prev => [...prev, {
       type: 'UPDATE_USER',
@@ -1380,7 +1382,7 @@ const App: React.FC = () => {
   const recordMovement = (mov: Omit<Movement, 'id' | 'data_hora' | 'usuario'>) => {
     let user = currentUser;
     if (!user) {
-      const saved = localStorage.getItem('rbv_user');
+      const saved = localStorage.getItem('wms_user');
       if (saved) {
         try {
           user = JSON.parse(saved);
@@ -1409,11 +1411,27 @@ const App: React.FC = () => {
   const handleLogin = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const fd = new FormData(e.currentTarget);
-    const email = String(fd.get('email')).toLowerCase();
+    const email = String(fd.get('email')).toLowerCase().trim();
     const p = String(fd.get('p'));
     
     setLoading(true);
     try {
+      if (!isSupabaseConfigured) {
+        const savedDemoUsersRaw = localStorage.getItem('wms_demo_users');
+        const demoUsers: User[] = savedDemoUsersRaw ? JSON.parse(savedDemoUsersRaw) : DEMO_USERS;
+        const found = demoUsers.find(u => u.email.toLowerCase() === email && u.password === p);
+        if (!found) {
+          showToast("E-mail ou senha incorretos (Demo: admin@demo.com / 123)");
+        } else {
+          setIsLogged(true);
+          setCurrentUser(found);
+          localStorage.setItem('wms_auth', 'true');
+          localStorage.setItem('wms_user', JSON.stringify(found));
+          showToast(`Bem-vindo ao Modo Demo, ${found.nome}!`);
+        }
+        return;
+      }
+
       // Busca o usuário diretamente no banco
       const { data, error } = await supabase
         .from('usuarios')
@@ -1427,8 +1445,8 @@ const App: React.FC = () => {
       } else {
         setIsLogged(true);
         setCurrentUser(data);
-        localStorage.setItem('rbv_auth', 'true');
-        localStorage.setItem('rbv_user', JSON.stringify(data));
+        localStorage.setItem('wms_auth', 'true');
+        localStorage.setItem('wms_user', JSON.stringify(data));
         showToast(`Bem-vindo, ${data.nome}!`);
       }
     } catch (err) {
@@ -1437,6 +1455,29 @@ const App: React.FC = () => {
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleEnterDemoMode = () => {
+    const demoAdmin = DEMO_USERS[0];
+    setIsLogged(true);
+    setCurrentUser(demoAdmin);
+    localStorage.setItem('wms_auth', 'true');
+    localStorage.setItem('wms_user', JSON.stringify(demoAdmin));
+    showToast(`Modo Demonstração ativado! Olá, ${demoAdmin.nome}`);
+  };
+
+  const handleResetDemoData = () => {
+    localStorage.setItem('wms_demo_streets', JSON.stringify(DEMO_STREETS));
+    localStorage.setItem('wms_demo_prods', JSON.stringify(DEMO_PRODUCTS));
+    localStorage.setItem('wms_demo_users', JSON.stringify(DEMO_USERS));
+    localStorage.setItem('wms_demo_movs', JSON.stringify(DEMO_MOVEMENTS));
+    localStorage.removeItem('wms_queue');
+    setStreets(DEMO_STREETS);
+    setProds(DEMO_PRODUCTS);
+    setUsers(DEMO_USERS);
+    setMovements(DEMO_MOVEMENTS);
+    setQueue([]);
+    showToast("Dados fictícios de demonstração restaurados!");
   };
 
   useEffect(() => {
@@ -1448,9 +1489,9 @@ const App: React.FC = () => {
       }, 800);
     }
     
-    if (localStorage.getItem('rbv_auth') === 'true') {
+    if (localStorage.getItem('wms_auth') === 'true') {
       setIsLogged(true);
-      const savedUser = localStorage.getItem('rbv_user');
+      const savedUser = localStorage.getItem('wms_user');
       if (savedUser) {
         try {
           setCurrentUser(JSON.parse(savedUser));
@@ -1468,6 +1509,15 @@ const App: React.FC = () => {
   }, [isLogged]);
 
   useEffect(() => {
+    if (!isSupabaseConfigured && isLogged) {
+      if (streets.length > 0) localStorage.setItem('wms_demo_streets', JSON.stringify(streets));
+      if (prods.length > 0) localStorage.setItem('wms_demo_prods', JSON.stringify(prods));
+      if (users.length > 0) localStorage.setItem('wms_demo_users', JSON.stringify(users));
+      localStorage.setItem('wms_demo_movs', JSON.stringify(movements));
+    }
+  }, [streets, prods, users, movements, isLogged]);
+
+  useEffect(() => {
     if (!showHistoryModal && !showUserHistory && view !== 'history') {
       setHistoryStart('');
       setHistoryEnd('');
@@ -1475,12 +1525,36 @@ const App: React.FC = () => {
   }, [showHistoryModal, showUserHistory, view]);
 
   useEffect(() => {
-    localStorage.setItem('rbv_queue', JSON.stringify(queue));
+    localStorage.setItem('wms_queue', JSON.stringify(queue));
   }, [queue]);
 
   const load = async () => {
     setLoading(true);
     try {
+      if (!isSupabaseConfigured) {
+        const sStr = localStorage.getItem('wms_demo_streets');
+        const pStr = localStorage.getItem('wms_demo_prods');
+        const uStr = localStorage.getItem('wms_demo_users');
+        const mStr = localStorage.getItem('wms_demo_movs');
+
+        const demoStreets = sStr ? JSON.parse(sStr) : DEMO_STREETS;
+        const demoProds = pStr ? JSON.parse(pStr) : DEMO_PRODUCTS;
+        const demoUsers = uStr ? JSON.parse(uStr) : DEMO_USERS;
+        const demoMovs = mStr ? JSON.parse(mStr) : DEMO_MOVEMENTS;
+
+        if (!sStr) localStorage.setItem('wms_demo_streets', JSON.stringify(demoStreets));
+        if (!pStr) localStorage.setItem('wms_demo_prods', JSON.stringify(demoProds));
+        if (!uStr) localStorage.setItem('wms_demo_users', JSON.stringify(demoUsers));
+        if (!mStr) localStorage.setItem('wms_demo_movs', JSON.stringify(demoMovs));
+
+        setStreets(demoStreets);
+        setProds(demoProds);
+        setUsers(demoUsers);
+        setMovements(demoMovs);
+        setLoading(false);
+        return;
+      }
+
       try {
         const { data: ruasData, error: ruasError } = await supabase.from('ruas').select('*').limit(10000);
         if (ruasError) {
@@ -1632,6 +1706,10 @@ const App: React.FC = () => {
 
   const sync = async () => {
     if (queue.length === 0 || isSyncing.current) return;
+    if (!isSupabaseConfigured) {
+      setQueue([]);
+      return;
+    }
     isSyncing.current = true;
     setLoading(true);
     const deltas = [...queue];
@@ -2222,18 +2300,18 @@ const App: React.FC = () => {
   return (
     <div className="flex flex-col md:flex-row h-screen overflow-hidden print:h-auto print:overflow-visible print:bg-white">
       {!isLogged ? (
-        <div className="fixed inset-0 bg-slate-900 flex items-center justify-center p-4 z-[9999]">
-          <div className="card-neo w-full max-w-md p-8 md:p-12 space-y-8 animate-in fade-in zoom-in duration-500">
+        <div className="fixed inset-0 bg-slate-900 flex items-center justify-center p-4 z-[9999] overflow-y-auto">
+          <div className="card-neo w-full max-w-md p-8 md:p-12 space-y-6 animate-in fade-in zoom-in duration-500 my-auto">
             <div className="text-center space-y-2">
-              <h1 className="text-4xl font-black italic tracking-tighter uppercase">RBV <span className="text-indigo-600">Mapa Estoque</span></h1>
-              <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Sistema de Gestão de Estoque</p>
+              <h1 className="text-4xl font-black italic tracking-tighter uppercase">WMS <span className="text-indigo-600">Mapa Estoque</span></h1>
+              <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Sistema Inteligente de Gestão de Armazém</p>
             </div>
             
-            <form onSubmit={handleLogin} className="space-y-6">
+            <form onSubmit={handleLogin} className="space-y-5">
               <div className="space-y-4">
                 <div className="space-y-1">
                   <label className="text-[10px] font-black text-slate-500 uppercase ml-1">E-mail</label>
-                  <input name="email" type="email" required className="w-full" />
+                  <input name="email" type="email" defaultValue={!isSupabaseConfigured ? 'admin@demo.com' : ''} required className="w-full" />
                 </div>
                 <div className="space-y-1">
                   <label className="text-[10px] font-black text-slate-500 uppercase ml-1">Senha</label>
@@ -2241,6 +2319,7 @@ const App: React.FC = () => {
                     <input 
                       name="p" 
                       type={showPassword ? "text" : "password"} 
+                      defaultValue={!isSupabaseConfigured ? '123' : ''}
                       required 
                       className="w-full pr-12" 
                     />
@@ -2270,9 +2349,31 @@ const App: React.FC = () => {
                 )}
               </button>
             </form>
+
+            {!isSupabaseConfigured && (
+              <div className="p-4 bg-indigo-50 border border-indigo-200 rounded-2xl space-y-3">
+                <div className="flex items-start gap-2.5 text-left">
+                  <Icons.Sparkles size={16} className="text-indigo-600 shrink-0 mt-0.5" />
+                  <div className="text-[11px] text-indigo-950 leading-relaxed">
+                    <p className="font-black uppercase text-[10px] text-indigo-700">Modo Demonstração Disponível</p>
+                    <p className="font-medium text-slate-600">
+                      Banco Supabase não configurado. Teste todas as funcionalidades com dados fictícios salvos localmente.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleEnterDemoMode}
+                  className="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white rounded-xl font-black text-[10px] uppercase tracking-widest transition-all flex items-center justify-center gap-2 shadow-md"
+                >
+                  <Icons.Play size={14} />
+                  ENTRAR EM MODO DEMONSTRAÇÃO
+                </button>
+              </div>
+            )}
             
-            <div className="pt-4 text-center">
-              <p className="text-[8px] font-black text-slate-300 uppercase tracking-[0.2em]">Versão 2.5.0 • 2026</p>
+            <div className="pt-2 text-center">
+              <p className="text-[8px] font-black text-slate-300 uppercase tracking-[0.2em]">WMS Portfolio Edition • 2026</p>
             </div>
           </div>
         </div>
@@ -2288,8 +2389,8 @@ const App: React.FC = () => {
             <Icons.Menu size={24} />
           </button>
           <div className="flex items-center gap-2">
-            <div className="w-8 h-8 bg-indigo-600 rounded-lg flex items-center justify-center text-white font-black text-xs">RBV</div>
-            <h1 className="text-slate-900 font-black text-sm tracking-tighter uppercase">RBV <span className="text-indigo-500">Mapa Estoque</span></h1>
+            <div className="w-8 h-8 bg-indigo-600 rounded-lg flex items-center justify-center text-white font-black text-xs">WMS</div>
+            <h1 className="text-slate-900 font-black text-sm tracking-tighter uppercase">WMS <span className="text-indigo-500">Mapa Estoque</span></h1>
           </div>
         </div>
         <button 
@@ -2314,8 +2415,8 @@ const App: React.FC = () => {
           <aside className="absolute left-0 top-0 bottom-0 w-72 bg-slate-900 shadow-2xl animate-in slide-in-from-left duration-300 flex flex-col">
             <div className="p-6 flex items-center justify-between border-b border-slate-800">
               <div className="flex items-center gap-2">
-                <div className="w-8 h-8 bg-indigo-600 rounded-lg flex items-center justify-center text-white font-black text-xs">RBV</div>
-                <h1 className="text-white font-black text-lg tracking-tighter uppercase">RBV <span className="text-indigo-500">Mapa Estoque</span></h1>
+                <div className="w-8 h-8 bg-indigo-600 rounded-lg flex items-center justify-center text-white font-black text-xs">WMS</div>
+                <h1 className="text-white font-black text-lg tracking-tighter uppercase">WMS <span className="text-indigo-500">Mapa Estoque</span></h1>
               </div>
               <button 
                 onClick={() => setIsMobileMenuOpen(false)}
@@ -2386,7 +2487,7 @@ const App: React.FC = () => {
       {/* Sidebar Desktop */}
       <aside className="sidebar w-64 bg-slate-900 text-slate-400 flex flex-col shrink-0 hidden md:flex print:hidden">
         <div className="p-8">
-          <h1 className="text-white font-black text-xl tracking-tighter uppercase">RBV <span className="text-indigo-500">Mapa Estoque</span></h1>
+          <h1 className="text-white font-black text-xl tracking-tighter uppercase">WMS <span className="text-indigo-500">Mapa Estoque</span></h1>
         </div>
         <nav className="flex-1 px-4 space-y-1">
           {menuItems.map((item: { id: string; label: string; icon: string }) => {
@@ -2449,8 +2550,8 @@ const App: React.FC = () => {
                 onClick={() => {
                   setIsLogged(false);
                   setCurrentUser(null);
-                  localStorage.removeItem('rbv_auth');
-                  localStorage.removeItem('rbv_user');
+                  localStorage.removeItem('wms_auth');
+                  localStorage.removeItem('wms_user');
                   setShowLogoutConfirm(false);
                 }}
                 className="w-full py-4 bg-rose-600 text-white rounded-2xl font-black text-[10px] uppercase tracking-widest shadow-lg shadow-rose-200 hover:bg-rose-700 transition-all active:scale-95"
@@ -2560,9 +2661,18 @@ const App: React.FC = () => {
       {/* Conteúdo Principal */}
       <main className="flex-1 overflow-y-auto p-4 md:p-8 custom-scrollbar bg-slate-50 text-slate-900 print:overflow-visible print:p-0 print:bg-white print:m-0">
         {!isSupabaseConfigured && (
-          <div className="mb-6 p-4 bg-amber-100 border-2 border-amber-300 rounded-xl text-amber-900 text-[10px] font-black uppercase tracking-widest flex items-center gap-3">
-            <Icons.AlertTriangle size={20} className="text-amber-600" />
-            <span>Banco de dados não configurado. Vá em Settings &gt; Environment Variables e configure VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY.</span>
+          <div className="mb-6 p-4 bg-indigo-50 border-2 border-indigo-200 rounded-xl text-indigo-950 text-[10px] font-black uppercase tracking-widest flex flex-col sm:flex-row sm:items-center justify-between gap-3 print:hidden">
+            <div className="flex items-center gap-3">
+              <Icons.Sparkles size={20} className="text-indigo-600 shrink-0" />
+              <span>Modo Demonstração ativo (dados fictícios salvos localmente). Configure VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY para conectar ao seu banco Supabase.</span>
+            </div>
+            <button
+              type="button"
+              onClick={handleResetDemoData}
+              className="px-3 py-2 bg-white hover:bg-indigo-100 text-indigo-700 border border-indigo-300 rounded-lg font-black text-[10px] uppercase tracking-wider shrink-0 transition-all"
+            >
+              Restaurar Dados Demo
+            </button>
           </div>
         )}
         {toast && (
@@ -2627,40 +2737,198 @@ const App: React.FC = () => {
               </div>
             </div>
           )}
-          {view === 'dashboard' && (
-            <div className="space-y-6">
-               <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
-                  <h2 className="text-2xl md:text-3xl font-black italic tracking-tighter uppercase border-b-4 border-indigo-500 pb-1">Painel Geral</h2>
-                  <button onClick={load} className="btn-action bg-white border-2 w-full md:w-auto">
-                     <Icons.RefreshCw color="#0f172a" className={loading ? 'animate-spin' : ''} size={16} strokeWidth={2.5}/>
-                     ATUALIZAR DADOS
-                  </button>
-               </div>
-               <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-                  <div onClick={() => setView('search')} className="card-neo p-6 md:p-8 cursor-pointer hover:border-indigo-400 transition-all">
-                     <p className="text-3xl md:text-4xl font-black">{prods.filter(p => !p.nome?.startsWith('[EXCLUÍDO]')).length}</p>
-                     <p className="text-[10px] font-bold text-slate-500 uppercase mt-1">Produtos no Banco</p>
-                  </div>
-                  <div onClick={() => { setFilter('pending'); setView('search'); }} className="card-neo p-6 md:p-8 cursor-pointer border-amber-300 bg-amber-50">
-                     <p className="text-3xl md:text-4xl font-black text-amber-700">{prods.filter(p => !p.id_rua && !p.nome?.startsWith('[EXCLUÍDO]')).length}</p>
-                     <p className="text-[10px] font-bold text-slate-500 uppercase mt-1">Pendentes de Endereço</p>
-                  </div>
-                  <div onClick={() => setView('view_streets')} className="card-neo p-6 md:p-8 bg-sky-50 border-sky-200 cursor-pointer hover:bg-sky-100 transition-all">
-                     <p className="text-3xl md:text-4xl font-black text-slate-900">{streets.length}</p>
-                     <p className="text-[10px] font-bold text-slate-500 uppercase mt-1">Total de Ruas</p>
-                  </div>
-                  {skuConflictMap.size > 0 && (
-                     <div onClick={() => { setSearch('conflito'); setView('search'); }} className="card-neo p-6 md:p-8 bg-rose-50 border-rose-300 cursor-pointer hover:bg-rose-100 transition-all">
-                        <div className="flex items-center justify-between">
-                           <p className="text-3xl md:text-4xl font-black text-rose-700">{skuConflictMap.size}</p>
-                           <Icons.AlertTriangle className="text-rose-600 animate-bounce" size={24} />
-                        </div>
-                        <p className="text-[10px] font-bold text-rose-800 uppercase mt-1">⚠️ SKUs Duplicados (Nomes Dif.)</p>
+          {view === 'dashboard' && (() => {
+            const activeProds = prods.filter(p => !p.nome?.startsWith('[EXCLUÍDO]'));
+            const pendingCount = activeProds.filter(p => !p.id_rua).length;
+            const totalUnits = activeProds.reduce((acc, p) => acc + (Number(p.ultima_contagem) || 0), 0);
+            const divergentCount = activeProds.filter(p => p.estoque_bling !== undefined && p.ultima_contagem !== undefined && Number(p.estoque_bling) !== Number(p.ultima_contagem)).length;
+
+            return (
+              <div className="space-y-6">
+                 <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                    <div>
+                      <h2 className="text-2xl md:text-3xl font-black italic tracking-tighter uppercase border-b-4 border-indigo-500 pb-1 w-fit">Painel Geral</h2>
+                      <p className="text-xs font-bold text-slate-400 uppercase tracking-widest mt-1.5">Visão operacional do armazém e ocupação física</p>
+                    </div>
+                    <button onClick={load} className="btn-action bg-white border-2 w-full md:w-auto">
+                       <Icons.RefreshCw color="#0f172a" className={loading ? 'animate-spin' : ''} size={16} strokeWidth={2.5}/>
+                       ATUALIZAR DADOS
+                    </button>
+                 </div>
+
+                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                    <div onClick={() => { setFilter('all'); setView('search'); }} className="card-neo p-6 cursor-pointer hover:border-indigo-400 transition-all">
+                       <div className="flex items-center justify-between mb-2">
+                         <span className="p-2 bg-indigo-50 text-indigo-600 rounded-xl"><Icons.Package size={18} /></span>
+                         <span className="text-[10px] font-black text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-lg">{totalUnits} UN.</span>
+                       </div>
+                       <p className="text-3xl md:text-4xl font-black">{activeProds.length}</p>
+                       <p className="text-[10px] font-bold text-slate-500 uppercase mt-1">Produtos Ativos no Mapa</p>
+                    </div>
+
+                    <div onClick={() => { setFilter('pending'); setView('search'); }} className="card-neo p-6 cursor-pointer border-amber-300 bg-amber-50 hover:bg-amber-100/70 transition-all">
+                       <div className="flex items-center justify-between mb-2">
+                         <span className="p-2 bg-amber-200/70 text-amber-800 rounded-xl"><Icons.MapPinOff size={18} /></span>
+                         <span className="text-[10px] font-black text-amber-800 uppercase">Ação</span>
+                       </div>
+                       <p className="text-3xl md:text-4xl font-black text-amber-700">{pendingCount}</p>
+                       <p className="text-[10px] font-bold text-slate-600 uppercase mt-1">Pendentes de Endereço</p>
+                    </div>
+
+                    <div onClick={() => setView('view_streets')} className="card-neo p-6 bg-sky-50 border-sky-200 cursor-pointer hover:bg-sky-100 transition-all">
+                       <div className="flex items-center justify-between mb-2">
+                         <span className="p-2 bg-sky-200/70 text-sky-700 rounded-xl"><Icons.Map size={18} /></span>
+                         <span className="text-[10px] font-black text-sky-700 uppercase">Mapa 2D</span>
+                       </div>
+                       <p className="text-3xl md:text-4xl font-black text-slate-900">{streets.length}</p>
+                       <p className="text-[10px] font-bold text-slate-500 uppercase mt-1">Ruas Configuradas</p>
+                    </div>
+
+                    {skuConflictMap.size > 0 ? (
+                       <div onClick={() => { setSearch('conflito'); setView('search'); }} className="card-neo p-6 bg-rose-50 border-rose-300 cursor-pointer hover:bg-rose-100 transition-all">
+                          <div className="flex items-center justify-between mb-2">
+                             <span className="p-2 bg-rose-200 text-rose-700 rounded-xl"><Icons.AlertTriangle size={18} /></span>
+                             <span className="text-[10px] font-black text-rose-700 uppercase">Conflito</span>
+                          </div>
+                          <p className="text-3xl md:text-4xl font-black text-rose-700">{skuConflictMap.size}</p>
+                          <p className="text-[10px] font-bold text-rose-800 uppercase mt-1">SKUs Duplicados</p>
+                       </div>
+                    ) : (
+                       <div onClick={() => setView('reports')} className="card-neo p-6 bg-emerald-50 border-emerald-200 cursor-pointer hover:bg-emerald-100 transition-all">
+                          <div className="flex items-center justify-between mb-2">
+                            <span className="p-2 bg-emerald-200/70 text-emerald-700 rounded-xl"><Icons.ClipboardCheck size={18} /></span>
+                            <span className="text-[10px] font-black text-emerald-700 uppercase">Inventário</span>
+                          </div>
+                          <p className="text-3xl md:text-4xl font-black text-emerald-800">{divergentCount}</p>
+                          <p className="text-[10px] font-bold text-slate-600 uppercase mt-1">Divergências ERP vs. Físico</p>
+                       </div>
+                    )}
+                 </div>
+
+                 {/* Ações Rápidas */}
+                 <div className="card-neo p-5">
+                   <div className="flex items-center gap-2 mb-3">
+                     <Icons.Zap size={15} className="text-indigo-600" />
+                     <h3 className="text-xs font-black uppercase tracking-widest text-slate-600">Ações Rápidas</h3>
+                   </div>
+                   <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                     <button
+                       onClick={() => { setEditItem(null); setClonedProduct(null); setShowProdModal(true); }}
+                       className="p-3.5 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-[11px] uppercase tracking-wider flex items-center justify-center gap-2 shadow-md transition-all active:scale-95"
+                     >
+                       <Icons.PlusCircle size={16} /> Novo Produto
+                     </button>
+                     <button
+                       onClick={() => setView('view_streets')}
+                       className="p-3.5 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white font-black text-[11px] uppercase tracking-wider flex items-center justify-center gap-2 shadow-md transition-all active:scale-95"
+                     >
+                       <Icons.LayoutGrid size={16} /> Abrir Mapa 2D
+                     </button>
+                     <button
+                       onClick={() => setShowSkuGeneratorModal(true)}
+                       className="p-3.5 rounded-2xl bg-purple-50 hover:bg-purple-100 text-purple-800 border-2 border-purple-200 font-black text-[11px] uppercase tracking-wider flex items-center justify-center gap-2 transition-all active:scale-95"
+                     >
+                       <Icons.Sparkles size={16} className="text-purple-600" /> Gerador SKU (IA)
+                     </button>
+                     <button
+                       onClick={() => setView('reports')}
+                       className="p-3.5 rounded-2xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-2 border-emerald-200 font-black text-[11px] uppercase tracking-wider flex items-center justify-center gap-2 transition-all active:scale-95"
+                     >
+                       <Icons.FileSpreadsheet size={16} className="text-emerald-600" /> Relatórios CSV
+                     </button>
+                   </div>
+                 </div>
+
+                 {/* Grid 2 Colunas: Ocupação por Rua + Últimas Movimentações */}
+                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                   <div className="card-neo p-6 space-y-4">
+                     <div className="flex items-center justify-between">
+                       <h3 className="font-black text-sm uppercase tracking-tight flex items-center gap-2 text-slate-800">
+                         <Icons.Warehouse size={18} className="text-indigo-600" />
+                         Ocupação por Rua
+                       </h3>
+                       <button onClick={() => setView('view_streets')} className="text-[10px] font-black uppercase text-indigo-600 hover:underline">
+                         Ver Mapa →
+                       </button>
                      </div>
-                  )}
-               </div>
-            </div>
-          )}
+                     <div className="space-y-3">
+                       {streets.length > 0 ? streets.map(st => {
+                         const stProds = activeProds.filter(p => String(p.id_rua) === String(st.id));
+                         const occupiedPositions = new Set(stProds.map(p => p.numero).filter(n => n > 0)).size;
+                         const totalPos = Math.max(1, Number(st.max_numeros) || 1);
+                         const pct = Math.min(100, Math.round((occupiedPositions / totalPos) * 100));
+                         return (
+                           <div
+                             key={st.id}
+                             onClick={() => { setSelStreet(st.id); setFilter('all'); setView('search'); }}
+                             className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 hover:border-indigo-300 cursor-pointer transition-all space-y-2"
+                           >
+                             <div className="flex items-center justify-between gap-2">
+                               <div className="min-w-0">
+                                 <span className="font-black text-xs uppercase text-slate-800">RUA {st.nome}</span>
+                                 {st.descricao && <p className="text-[10px] font-medium text-slate-500 truncate">{st.descricao}</p>}
+                               </div>
+                               <div className="text-right shrink-0">
+                                 <span className="text-xs font-black text-indigo-700">{stProds.length} itens</span>
+                                 <p className="text-[9px] font-bold text-slate-400 uppercase">{occupiedPositions}/{totalPos} pos. ({pct}%)</p>
+                               </div>
+                             </div>
+                             <div className="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
+                               <div className="h-full bg-indigo-600 rounded-full transition-all" style={{ width: `${pct}%` }} />
+                             </div>
+                           </div>
+                         );
+                       }) : (
+                         <p className="text-xs text-slate-400 font-bold italic py-6 text-center">Nenhuma rua cadastrada ainda.</p>
+                       )}
+                     </div>
+                   </div>
+
+                   <div className="card-neo p-6 space-y-4">
+                     <div className="flex items-center justify-between">
+                       <h3 className="font-black text-sm uppercase tracking-tight flex items-center gap-2 text-slate-800">
+                         <Icons.History size={18} className="text-indigo-600" />
+                         Últimas Movimentações
+                       </h3>
+                       <button onClick={() => setView('history')} className="text-[10px] font-black uppercase text-indigo-600 hover:underline">
+                         Ver Tudo →
+                       </button>
+                     </div>
+                     <div className="space-y-2.5">
+                       {movements.slice(0, 5).length > 0 ? movements.slice(0, 5).map(m => (
+                         <div key={m.id} className="p-3 rounded-2xl bg-slate-50 border border-slate-100 flex items-start justify-between gap-3">
+                           <div className="min-w-0 space-y-1">
+                             <div className="flex flex-wrap items-center gap-1.5">
+                               <span className={`text-[9px] font-black px-2 py-0.5 rounded-md uppercase ${
+                                 m.tipo === 'ENTRADA' ? 'bg-emerald-100 text-emerald-700' :
+                                 m.tipo === 'CONTAGEM' ? 'bg-amber-100 text-amber-700' :
+                                 m.tipo === 'EXCLUÍDO' ? 'bg-rose-100 text-rose-700' :
+                                 m.tipo === 'EDIÇÃO' ? 'bg-sky-100 text-sky-700' :
+                                 'bg-indigo-100 text-indigo-700'
+                               }`}>
+                                 {m.tipo}
+                               </span>
+                               {m.sku_produto && (
+                                 <span className="text-[10px] font-mono font-black text-slate-600">{formatSKU(m.sku_produto)}</span>
+                               )}
+                             </div>
+                             <p className="text-xs font-bold text-slate-800 truncate">{m.nome_produto || m.detalhes || 'Movimentação'}</p>
+                             {m.detalhes && <p className="text-[10px] text-slate-500 truncate">{m.detalhes}</p>}
+                           </div>
+                           <div className="text-right shrink-0">
+                             <span className="text-[9px] font-bold text-slate-400 block">{new Date(m.data_hora).toLocaleDateString('pt-BR')}</span>
+                             <span className="text-[9px] font-black text-slate-500 uppercase">{m.usuario}</span>
+                           </div>
+                         </div>
+                       )) : (
+                         <p className="text-xs text-slate-400 font-bold italic py-6 text-center">Nenhuma movimentação registrada ainda.</p>
+                       )}
+                     </div>
+                   </div>
+                 </div>
+              </div>
+            );
+          })()}
 
           {view === 'history' && (
             <div className="space-y-6">
@@ -3038,7 +3306,7 @@ const App: React.FC = () => {
                         onClick={handleSyncStockBalancesOnly} 
                         disabled={syncingBling} 
                         className="flex-1 md:flex-none px-3.5 py-2 rounded-xl font-black uppercase text-[10px] border-2 border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 flex items-center justify-center gap-1.5 transition-all shadow-sm active:scale-95"
-                        title="Atualizar apenas as quantidades em estoque do Bling (Depósito RBV Marcílio)"
+                        title="Atualizar apenas as quantidades em estoque do Bling (Depósito configurado)"
                      >
                         <Icons.RefreshCw size={13} className={syncingBling ? "animate-spin text-indigo-600" : "text-indigo-600"} />
                         {syncingBling ? 'ATUALIZANDO...' : '🔄 ATUALIZAR ESTOQUE'}
@@ -3169,8 +3437,8 @@ const App: React.FC = () => {
                                              N{p.nivel}
                                           </div>
                                        </div>
-                                       <div className="text-left flex flex-col justify-between" title="Estoque Atual no depósito RBV Marcilio Oliveira (Bling)">
-                                          <p className="text-blue-600 text-[9px] font-black uppercase mb-1 truncate">EST. RBV</p>
+                                       <div className="text-left flex flex-col justify-between" title="Estoque Atual no ERP (Bling)">
+                                          <p className="text-blue-600 text-[9px] font-black uppercase mb-1 truncate">EST. ERP</p>
                                           <div className="loc-highlight !bg-blue-50 !text-blue-700 !border-blue-200 !text-xl md:!text-2xl px-2 py-1 text-center rounded-xl border flex-1 flex flex-col items-center justify-center shadow-sm">
                                              {p.estoque_bling ?? 0}
                                           </div>
@@ -3296,8 +3564,8 @@ const App: React.FC = () => {
                                            <div className="loc-highlight text-xl md:text-2xl py-2 px-1 text-center bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-center shadow-sm">
                                               P{p.numero}<span className="text-slate-300 mx-0.5">/</span>N{p.nivel}
                                            </div>
-                                           <div className="loc-highlight !bg-blue-50 !text-blue-700 !border-blue-200 text-xl md:text-2xl py-1.5 px-1 text-center border rounded-xl flex flex-col justify-center shadow-sm" title="Estoque Atual no depósito RBV Marcílio Oliveira (Bling)">
-                                              <span className="text-[8px] font-black uppercase block opacity-70 tracking-wider">EST. RBV</span>
+                                           <div className="loc-highlight !bg-blue-50 !text-blue-700 !border-blue-200 text-xl md:text-2xl py-1.5 px-1 text-center border rounded-xl flex flex-col justify-center shadow-sm" title="Estoque Atual no ERP (Bling)">
+                                              <span className="text-[8px] font-black uppercase block opacity-70 tracking-wider">EST. ERP</span>
                                               <span>{p.estoque_bling ?? 0}</span>
                                            </div>
                                            <div className="loc-highlight !bg-emerald-50 !text-emerald-700 !border-emerald-200 text-xl md:text-2xl py-1.5 px-1 text-center border rounded-xl flex flex-col justify-center shadow-sm" title="Última contagem registrada no app">
@@ -3312,8 +3580,8 @@ const App: React.FC = () => {
                                            ⚠️ NÃO ALOCADO
                                         </span>
                                         <div className="grid grid-cols-2 gap-2 items-stretch">
-                                           <div className="loc-highlight !bg-blue-50 !text-blue-700 !border-blue-200 text-xl md:text-2xl py-1.5 px-2 text-center border rounded-xl flex flex-col justify-center shadow-sm" title="Estoque Atual no depósito RBV Marcílio Oliveira (Bling)">
-                                              <span className="text-[8px] font-black uppercase block opacity-70 tracking-wider">EST. RBV</span>
+                                           <div className="loc-highlight !bg-blue-50 !text-blue-700 !border-blue-200 text-xl md:text-2xl py-1.5 px-2 text-center border rounded-xl flex flex-col justify-center shadow-sm" title="Estoque Atual no ERP (Bling)">
+                                              <span className="text-[8px] font-black uppercase block opacity-70 tracking-wider">EST. ERP</span>
                                               <span>{p.estoque_bling ?? 0}</span>
                                            </div>
                                            <div className="loc-highlight !bg-emerald-50 !text-emerald-700 !border-emerald-200 text-xl md:text-2xl py-1.5 px-2 text-center border rounded-xl flex flex-col justify-center shadow-sm" title="Última contagem registrada no app">
@@ -3962,7 +4230,7 @@ const App: React.FC = () => {
                                    </div>
                                    <div className="space-y-1">
                                      <label className="font-bold text-[10px] uppercase ml-1 text-blue-700 flex items-center gap-1">
-                                       <Icons.Package size={12} className="text-blue-600" /> Estoque RBV Marcílio (Bling)
+                                       <Icons.Package size={12} className="text-blue-600" /> Estoque ERP (Bling)
                                      </label>
                                      <div className="w-full py-2 px-3 bg-blue-50/70 border border-blue-200 rounded-xl font-black text-blue-800 text-sm flex items-center justify-between">
                                        <span>{editItem?.estoque_bling !== undefined ? editItem.estoque_bling : (clonedProduct?.estoque_bling ?? 0)}</span>
@@ -4922,7 +5190,7 @@ const App: React.FC = () => {
                   </div>
                   
                   <div className="hidden print:block mb-6">
-                    <h1 className="text-3xl font-black uppercase italic mb-2">RBV Mapa Estoque</h1>
+                    <h1 className="text-3xl font-black uppercase italic mb-2">WMS Mapa Estoque</h1>
                     <h2 className="text-xl font-bold text-slate-600 uppercase">Relatório de Inventário & Datas de Contagem</h2>
                     <p className="text-sm font-bold text-slate-400 mt-1">Data de Emissão: {new Date().toLocaleDateString()}</p>
                   </div>
@@ -4936,7 +5204,7 @@ const App: React.FC = () => {
                           <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500">Nome / Localização</th>
                           <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500 text-center">Última Contagem (Qtd)</th>
                           <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-slate-500 text-center">Data da Contagem</th>
-                          <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-blue-600 text-center">Estoque RBV Marcílio</th>
+                          <th className="py-3 px-4 font-black uppercase text-xs tracking-widest text-blue-600 text-center">Estoque ERP (Bling)</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -5060,6 +5328,18 @@ const App: React.FC = () => {
                       placeholder="Client Secret gerado no Bling"
                     />
                   </div>
+                  <div className="space-y-2">
+                    <label className="text-[10px] font-black tracking-widest text-slate-400 uppercase">Depósito Alvo no Bling (Opcional)</label>
+                    <input 
+                      value={blingDepositName} 
+                      onChange={e => {
+                        setBlingDepositName(e.target.value);
+                        localStorage.setItem('wms_bling_deposit', e.target.value);
+                      }}
+                      className="w-full bg-slate-50 border-2 border-slate-100 rounded-xl px-4 py-3 font-bold focus:border-indigo-500 outline-none" 
+                      placeholder="Deixe em branco para usar o Depósito Padrão do Bling"
+                    />
+                  </div>
                 </div>
 
                 <div className="flex flex-col sm:flex-row gap-4 pt-4">
@@ -5096,7 +5376,7 @@ const App: React.FC = () => {
                       Atualizar Apenas Saldos de Estoque (Bling)
                     </h3>
                     <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                      Consulta a API de saldos do Bling (Depósito <strong>RBV Marcílio Oliveira</strong>) e atualiza imediatamente as quantidades de estoque de todos os produtos cadastrados. Super rápido!
+                      Consulta a API de saldos do Bling (Depósito <strong>{blingDepositName.trim() || 'Padrão'}</strong>) e atualiza imediatamente as quantidades de estoque de todos os produtos cadastrados. Super rápido!
                     </p>
                   </div>
                 </div>
@@ -5300,7 +5580,7 @@ const App: React.FC = () => {
                                         try {
                                           const { fetchBlingDeposits, postBlingStock } = await import('./services/bling');
                                           const depositos = await fetchBlingDeposits();
-                                          const targetDep = depositos.find((d: any) => d.descricao?.toLowerCase().includes("marcilio")) || depositos[0];
+                                          const targetDep = findTargetBlingDeposit(depositos, blingDepositName) || depositos[0];
                                           if (targetDep) {
                                             await postBlingStock(comp.produto.id, targetDep.id, totalNeeded, `Componente do kit ${compositionModal.product?.sku_principal}`);
                                             showToast(`✅ Estoque de ${compName} enviado para o Bling (${totalNeeded} un)!`);
@@ -5355,7 +5635,7 @@ const App: React.FC = () => {
                             try {
                               const { fetchBlingDeposits, postBlingStock } = await import('./services/bling');
                               const depositos = await fetchBlingDeposits();
-                              const targetDep = depositos.find((d: any) => d.descricao?.toLowerCase().includes("marcilio")) || depositos[0];
+                              const targetDep = findTargetBlingDeposit(depositos, blingDepositName) || depositos[0];
                               if (targetDep) {
                                 await postBlingStock(comp.produto.id, targetDep.id, totalNeeded, `Componente do kit ${compositionModal.product?.sku_principal}`);
                                 successCount++;
